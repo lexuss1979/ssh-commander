@@ -671,8 +671,12 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
           setRunning(false);
           // The step-limit stop (issue #5) is the only done that offers a
           // continuation; a regular completion or a user stop clears it.
-          setStepLimitReached(msg.stepLimit === true);
-          if (msg.note) {
+          const stepLimit = msg.stepLimit === true;
+          setStepLimitReached(stepLimit);
+          // The step-limit stop is explained by the "Continue" card itself —
+          // the single message about the limit. The done note is not printed
+          // into the feed then (a duplicate), unlike a user-stop note.
+          if (msg.note && !stepLimit) {
             setMessages((prev) => [...prev, { id: nextId++, role: 'assistant', content: `⚠️ ${String(msg.note)}` }]);
           }
           void refreshDialogues();
