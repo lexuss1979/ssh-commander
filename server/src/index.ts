@@ -30,6 +30,9 @@ import { snippetsRouter } from './routes/snippets.js';
 import { packagesRouter } from './routes/packages.js';
 import { alertsRouter } from './routes/alerts.js';
 import { nginxRouter } from './routes/nginx.js';
+import { mcpApiRouter } from './routes/mcp.js';
+import { mcpHttpRouter, mcpErrorHandler } from './mcp/server.js';
+import { attachMcpOperator } from './mcp/pending.js';
 import { requireProfile } from './profiles.js';
 import { attachTerminal } from './ws/terminal.js';
 import { handleAgentWs, parseAgentLang } from './ws/agent.js';
@@ -97,6 +100,17 @@ app.use('/api/alerts', requireAuth, alertsRouter);
 app.use('/api/nginx', requireAuth, nginxRouter);
 // Settings page (epic 23): password and AI config changes are behind auth.
 app.use('/api/settings', requireAuth, settingsRouter);
+// MCP server (docs/mcp-plan.md): token CRUD, pending approvals and the call
+// journal for the Settings UI — session-authenticated like every /api route.
+app.use('/api/mcp', requireAuth, mcpApiRouter);
+
+// The MCP endpoint itself: bearer-token JSON-RPC, deliberately outside /api
+// and its Origin gate — MCP clients are non-browser programs, the token is
+// the boundary (a cross-site page cannot set the Authorization header).
+app.use('/mcp', mcpHttpRouter);
+// Malformed JSON bodies get a JSON-RPC parse error (the global express.json
+// rejects before the router — handled here, not by the generic 500 below).
+app.use('/mcp', mcpErrorHandler);
 
 // SPA static files (built web app).
 if (fs.existsSync(config.webDist)) {
@@ -164,11 +178,17 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (url.pathname !== '/ws/terminal' && url.pathname !== '/ws/agent') {
+  if (url.pathname !== '/ws/terminal' && url.pathname !== '/ws/agent' && url.pathname !== '/ws/mcp') {
     socket.destroy();
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
+    // The MCP approvals feed (docs/mcp-plan.md): no profile binding — the
+    // hub broadcasts every pending cross-server approval to the operator.
+    if (url.pathname === '/ws/mcp') {
+      attachMcpOperator(ws);
+      return;
+    }
     const profileId = url.searchParams.get('profileId') ?? '';
     let profile;
     try {

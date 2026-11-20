@@ -24,6 +24,7 @@ import { AgentPage } from './pages/AgentPage';
 import { ProfileModal } from './components/ProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { AlertsBell } from './components/AlertsBell';
+import { McpApprovals } from './components/McpApprovals';
 import { useT } from './i18n';
 import type { I18nKey } from './i18n';
 
@@ -865,6 +866,10 @@ export default function App() {
           onClose={() => setShowSettings(false)}
         />
       )}
+
+      {/* Pending MCP approvals (docs/mcp-plan.md): a floating panel fed by
+          the /ws/mcp socket; renders nothing while the list is empty. */}
+      <McpApprovals showError={showError} />
 
       {toastView}
     </div>

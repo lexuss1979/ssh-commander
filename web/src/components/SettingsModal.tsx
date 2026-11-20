@@ -5,6 +5,7 @@ import { PROVIDERS, type AiProvider } from '../ai-providers';
 import type { AlertsSettings } from '../alerts';
 import { AiCostsPage } from '../pages/AiCostsPage';
 import { AlertsSettingsForm } from './AlertsSettingsForm';
+import { McpSection } from './McpSection';
 import { Modal } from './Modal';
 import { useT } from '../i18n';
 import type { I18nKey } from '../i18n';
@@ -22,7 +23,7 @@ const SUN_ICON = (
   </svg>
 );
 
-type SettingsSection = 'interface' | 'security' | 'ai' | 'ai-costs' | 'alerts';
+type SettingsSection = 'interface' | 'security' | 'ai' | 'ai-costs' | 'alerts' | 'mcp';
 
 const SECTIONS: Array<{ id: SettingsSection; labelKey: I18nKey }> = [
   { id: 'interface', labelKey: 'settings.sectionInterface' },
@@ -30,6 +31,7 @@ const SECTIONS: Array<{ id: SettingsSection; labelKey: I18nKey }> = [
   { id: 'ai', labelKey: 'settings.aiTitle' },
   { id: 'ai-costs', labelKey: 'app.aiCosts' },
   { id: 'alerts', labelKey: 'alerts.panelTitle' },
+  { id: 'mcp', labelKey: 'settings.sectionMcp' },
 ];
 
 interface Props {
@@ -136,6 +138,7 @@ export function SettingsModal({
             />
           </section>
         )}
+        {section === 'mcp' && <McpSection showError={showError} showSuccess={showSuccess} />}
       </div>
     </Modal>
   );
