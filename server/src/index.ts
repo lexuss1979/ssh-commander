@@ -32,7 +32,9 @@ import { alertsRouter } from './routes/alerts.js';
 import { nginxRouter } from './routes/nginx.js';
 import { mcpApiRouter } from './routes/mcp.js';
 import { mcpHttpRouter, mcpErrorHandler } from './mcp/server.js';
-import { attachMcpOperator } from './mcp/pending.js';
+import { attachMcpOperator } from './mcp/operators.js';
+import { pendingFrame } from './mcp/pending.js';
+import { statusFrame } from './mcp/status.js';
 import { requireProfile } from './profiles.js';
 import { attachTerminal } from './ws/terminal.js';
 import { handleAgentWs, parseAgentLang } from './ws/agent.js';
@@ -183,10 +185,11 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    // The MCP approvals feed (docs/mcp-plan.md): no profile binding — the
-    // hub broadcasts every pending cross-server approval to the operator.
+    // The MCP operator feed (docs/mcp-plan.md): no profile binding — the
+    // hub broadcasts pending approvals and client-activity status for all
+    // servers to the web UI.
     if (url.pathname === '/ws/mcp') {
-      attachMcpOperator(ws);
+      attachMcpOperator(ws, [pendingFrame(), statusFrame()]);
       return;
     }
     const profileId = url.searchParams.get('profileId') ?? '';

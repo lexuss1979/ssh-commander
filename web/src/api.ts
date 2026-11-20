@@ -1413,8 +1413,9 @@ export interface McpAuditEntry {
   durationMs: number;
 }
 
-export function fetchMcpAudit(limit = 50): Promise<{ items: McpAuditEntry[] }> {
-  return api(`/api/mcp/audit?limit=${limit}`);
+export function fetchMcpAudit(limit = 50, tokenId?: string): Promise<{ items: McpAuditEntry[] }> {
+  const filter = tokenId ? `&tokenId=${encodeURIComponent(tokenId)}` : '';
+  return api(`/api/mcp/audit?limit=${limit}${filter}`);
 }
 
 export interface McpPendingItem {

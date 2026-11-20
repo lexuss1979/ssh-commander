@@ -3,17 +3,27 @@ import { z } from 'zod';
 import { createMcpToken, listMcpTokens, revokeMcpToken, McpTokenError } from '../mcp/tokens.js';
 import { decideMcpApproval, pendingApprovals } from '../mcp/pending.js';
 import { recentMcpCalls } from '../mcp/audit.js';
+import { activityByToken } from '../mcp/status.js';
 
 /**
  * MCP management API for the Settings UI (docs/mcp-plan.md): token CRUD,
- * pending approvals and the call journal. Everything sits behind
- * requireAuth (mounted in index.ts) — the MCP endpoint itself is the only
- * bearer-token-authenticated surface of the app.
+ * pending approvals, live client activity and the call journal. Everything
+ * sits behind requireAuth (mounted in index.ts) — the MCP endpoint itself
+ * is the only bearer-token-authenticated surface of the app.
  */
 export const mcpApiRouter = Router();
 
 mcpApiRouter.get('/tokens', (_req, res) => {
-  res.json({ tokens: listMcpTokens() });
+  // The token list is enriched with the live pulse (mcp/status.ts): a
+  // stateless HTTP client has no "session", so the freshest last-seen and
+  // the running-calls counter come from memory, not the persisted
+  // lastUsedAt (which is throttled to once a minute).
+  const activity = activityByToken();
+  const tokens = listMcpTokens().map((token) => {
+    const live = activity.get(token.id);
+    return live ? { ...token, lastSeenAt: live.lastSeenAt, inFlight: live.inFlight } : token;
+  });
+  res.json({ tokens });
 });
 
 const createBodySchema = z.object({
@@ -79,5 +89,10 @@ mcpApiRouter.post('/approvals/:id', (req, res) => {
 
 mcpApiRouter.get('/audit', (req, res) => {
   const limit = Number(req.query.limit);
-  res.json({ items: recentMcpCalls(Number.isFinite(limit) ? limit : 100) });
+  // The journal loads on demand; `tokenId` narrows it to one client.
+  const filter = typeof req.query.tokenId === 'string' && req.query.tokenId ? req.query.tokenId : null;
+  const items = filter
+    ? recentMcpCalls(Number.isFinite(limit) ? limit : 100).filter((r) => r.tokenId === filter)
+    : recentMcpCalls(Number.isFinite(limit) ? limit : 100);
+  res.json({ items });
 });

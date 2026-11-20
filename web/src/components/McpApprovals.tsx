@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
-import { decideMcpApproval, type McpPendingItem } from '../api';
+import { useEffect, useState } from 'react';
+import { decideMcpApproval } from '../api';
+import { dismissPending, useMcpFeed } from '../hooks/useMcpFeed';
 import { useT } from '../i18n';
 import type { I18nKey } from '../i18n';
 
@@ -38,53 +39,21 @@ function argsSummary(args: Record<string, unknown>): string {
  * Pending MCP approvals (docs/mcp-plan.md): an `operate`-scope mutation
  * called by an external coding agent parks on the server until a human
  * decides. This component is the human side — a floating panel fed by the
- * `/ws/mcp` socket (session-cookie auth): the server pushes the full
+ * shared `/ws/mcp` feed (useMcpFeed): the server pushes the full
  * `mcp_pending` snapshot on connect and on every change, so a decision made
- * in another tab disappears here too. The socket reconnects on close while
- * the app stays authenticated.
+ * in another tab disappears here too. Renders nothing while the list is
+ * empty.
  */
 export function McpApprovals({ showError }: { showError: (msg: string) => void }) {
   const { t } = useT();
-  const [items, setItems] = useState<McpPendingItem[]>([]);
+  const { pending: items } = useMcpFeed();
   const [deciding, setDeciding] = useState<string | null>(null);
   // Re-render every second for the countdown to expiresAt.
   const [, tick] = useState(0);
-  const socketRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     const interval = window.setInterval(() => tick((n) => n + 1), 1000);
     return () => window.clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    let closed = false;
-    let retry: number | null = null;
-    const connect = (): void => {
-      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const ws = new WebSocket(`${proto}://${window.location.host}/ws/mcp`);
-      socketRef.current = ws;
-      ws.onmessage = (event) => {
-        try {
-          const frame = JSON.parse(String(event.data)) as { type?: string; items?: McpPendingItem[] };
-          if (frame.type === 'mcp_pending' && Array.isArray(frame.items)) {
-            setItems(frame.items);
-          }
-        } catch {
-          /* ignore malformed frames */
-        }
-      };
-      ws.onclose = () => {
-        if (closed) return;
-        retry = window.setTimeout(connect, 2000);
-      };
-    };
-    connect();
-    return () => {
-      closed = true;
-      if (retry !== null) window.clearTimeout(retry);
-      socketRef.current?.close();
-      socketRef.current = null;
-    };
   }, []);
 
   const decide = async (id: string, decision: 'approve' | 'reject') => {
@@ -93,7 +62,7 @@ export function McpApprovals({ showError }: { showError: (msg: string) => void }
       await decideMcpApproval(id, decision);
       // The server broadcasts the updated snapshot over the socket; the
       // optimistic local removal avoids a flicker on slow frames.
-      setItems((cur) => cur.filter((item) => item.id !== id));
+      dismissPending(id);
     } catch (err) {
       showError((err as Error).message);
     } finally {

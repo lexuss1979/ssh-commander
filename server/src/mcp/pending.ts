@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { WebSocket } from 'ws';
+import { broadcastToOperators, hasOpenOperator } from './operators.js';
 
 /**
  * Approval hub for MCP tool calls (docs/mcp-plan.md).
@@ -10,11 +10,11 @@ import type { WebSocket } from 'ws';
  * UI (the same invariant as the web agent: irreversible actions are
  * confirmed by the user, never by the calling model).
  *
- * The web UI subscribes over WS `/ws/mcp` (session-cookie auth, same gate
- * as the other sockets) and receives the full pending snapshot on connect
- * and on every change — the `message_queue` frame pattern. With no
- * operator connected a pending call is pointless: it is refused immediately
- * (fail-closed) instead of silently expiring two minutes later.
+ * The web UI subscribes over WS `/ws/mcp` (operators.ts) and receives the
+ * full pending snapshot on connect and on every change — the
+ * `message_queue` frame pattern. With no operator connected a pending call
+ * is pointless: it is refused immediately (fail-closed) instead of
+ * silently expiring two minutes later.
  */
 
 export const MCP_APPROVAL_TIMEOUT_MS = 120_000;
@@ -40,28 +40,15 @@ interface PendingEntry {
   timer: NodeJS.Timeout;
 }
 
-const operators = new Set<WebSocket>();
 const pending = new Map<string, PendingEntry>();
 
 function broadcast(): void {
-  const items = [...pending.values()].map((p) => p.view);
-  const frame = JSON.stringify({ type: 'mcp_pending', items });
-  for (const ws of operators) {
-    if (ws.readyState === ws.OPEN) ws.send(frame);
-  }
-}
-
-/** A web UI socket joins (the /ws/mcp upgrade in index.ts). */
-export function attachMcpOperator(ws: WebSocket): void {
-  operators.add(ws);
-  ws.on('close', () => operators.delete(ws));
-  // The fresh snapshot lets a reconnected tab render the list at once.
-  ws.send(JSON.stringify({ type: 'mcp_pending', items: [...pending.values()].map((p) => p.view) }));
+  broadcastToOperators({ type: 'mcp_pending', items: [...pending.values()].map((p) => p.view) });
 }
 
 /** Whether an approval can be seen and decided at all right now. */
 export function hasMcpOperator(): boolean {
-  return [...operators].some((ws) => ws.readyState === ws.OPEN);
+  return hasOpenOperator();
 }
 
 export function pendingApprovals(): McpPendingApproval[] {
@@ -114,4 +101,9 @@ export function clearPendingApprovals(): void {
   }
   pending.clear();
   broadcast();
+}
+
+/** The `mcp_pending` frame payload for the operator socket. */
+export function pendingFrame(): { type: 'mcp_pending'; items: McpPendingApproval[] } {
+  return { type: 'mcp_pending', items: pendingApprovals() };
 }

@@ -7,6 +7,7 @@ import { classifyMcpCall, mcpToolDefs, toolsForScope } from './policy.js';
 import { verifyMcpToken, touchMcpToken } from './tokens.js';
 import { recordMcpCall, type McpAuditStatus } from './audit.js';
 import { hasMcpOperator, requestMcpApproval } from './pending.js';
+import { acquireToolSlot, inFlightCount, noteMcpRequest, releaseToolSlot } from './status.js';
 
 /**
  * The MCP server (docs/mcp-plan.md): a stateless streamable-HTTP endpoint on
@@ -61,8 +62,8 @@ function rejectedResult(status: McpAuditStatus, text: string): { result: Record<
   return { result: toolTextResult(text, true), status };
 }
 
-// Per-token in-flight tool executions (the busy gate).
-const inFlight = new Map<string, number>();
+// Per-token in-flight tool executions live in mcp/status.ts — the busy gate
+// and the live UI feed read the same counter.
 
 function audit(
   entry: McpTokenEntry,
@@ -174,20 +175,17 @@ async function run(
   started: number,
   approved: boolean,
 ): Promise<{ result: Record<string, unknown>; status: McpAuditStatus; approved?: boolean }> {
-  const active = inFlight.get(entry.id) ?? 0;
-  if (active >= MAX_CONCURRENT_CALLS) {
+  if (inFlightCount(entry.id) >= MAX_CONCURRENT_CALLS) {
     const out = rejectedResult('busy', `Too many concurrent tool calls for this token (limit ${MAX_CONCURRENT_CALLS}). Finish or await the previous calls first.`);
     audit(entry, name, out.status, Date.now() - started);
     return out;
   }
-  inFlight.set(entry.id, active + 1);
+  acquireToolSlot(entry);
   let executed: ToolRunResult;
   try {
     executed = await runServerTool({ profile, lang: 'en' }, name, args);
   } finally {
-    const left = (inFlight.get(entry.id) ?? 1) - 1;
-    if (left > 0) inFlight.set(entry.id, left);
-    else inFlight.delete(entry.id);
+    releaseToolSlot(entry);
   }
   audit(entry, name, executed.status === 'ok' ? 'ok' : 'error', Date.now() - started, approved);
   return {
@@ -283,6 +281,9 @@ mcpHttpRouter.post('/', async (req, res) => {
     return;
   }
   touchMcpToken(entry.id);
+  // Live pulse for the web UI (mcp_status frames): "connected" for a
+  // stateless HTTP client means "seen just now".
+  noteMcpRequest(entry);
 
   const body = req.body;
   const messages = Array.isArray(body) ? body : [body];

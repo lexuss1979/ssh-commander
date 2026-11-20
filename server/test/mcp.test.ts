@@ -79,6 +79,8 @@ let cookie = '';
 let server: Server;
 let tokens: typeof import('../src/mcp/tokens.js');
 let pending: typeof import('../src/mcp/pending.js');
+let operators: typeof import('../src/mcp/operators.js');
+let status: typeof import('../src/mcp/status.js');
 let profilesMod: typeof import('../src/profiles.js');
 let settingsMod: typeof import('../src/services/settings.js');
 let auth: typeof import('../src/auth.js');
@@ -122,6 +124,8 @@ beforeAll(async () => {
   profilesMod = await import('../src/profiles.js');
   tokens = await import('../src/mcp/tokens.js');
   pending = await import('../src/mcp/pending.js');
+  operators = await import('../src/mcp/operators.js');
+  status = await import('../src/mcp/status.js');
   const { mcpHttpRouter, mcpErrorHandler } = await import('../src/mcp/server.js');
   const { mcpApiRouter } = await import('../src/routes/mcp.js');
 
@@ -360,8 +364,8 @@ describe('mcp tools/call policy', () => {
 describe('mcp approval flow', () => {
   it('an operate mutation pends in the web UI and runs after approve', async () => {
     const operator = new FakeWs();
-    pending.attachMcpOperator(operator as never);
-    // The snapshot frame arrives on connect — the list is empty at this point.
+    operators.attachMcpOperator(operator as never, [pending.pendingFrame(), status.statusFrame()]);
+    // The snapshot frames arrive on connect — the list is empty at this point.
     expect(operator.framesOfType('mcp_pending')[0]?.items).toEqual([]);
 
     const call = rpc(secretOperate, 'tools/call', { name: 'write_file', arguments: { path: '/srv/app/conf.yml', content: 'x: 1' } });
@@ -394,7 +398,7 @@ describe('mcp approval flow', () => {
 
   it('a rejected call returns a rejection result to the client', async () => {
     const operator = new FakeWs();
-    pending.attachMcpOperator(operator as never);
+    operators.attachMcpOperator(operator as never);
 
     const call = rpc(secretOperate, 'tools/call', { name: 'docker_action', arguments: { action: 'restart', target: 'web' } });
     await vi.waitFor(() => {
@@ -435,6 +439,68 @@ describe('mcp approval flow', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('mcp live status', () => {
+  it('a request stamps lastSeenAt and pushes an mcp_status frame to operators', async () => {
+    const operator = new FakeWs();
+    operators.attachMcpOperator(operator as never);
+
+    await rpc(secretReadonly, 'tools/list');
+    // The broadcast is throttled (500 ms) — the trailing frame always lands.
+    await vi.waitFor(() => {
+      const frames = operator.framesOfType('mcp_status');
+      expect(frames.length).toBeGreaterThan(0);
+    });
+    const frame = operator.framesOfType('mcp_status').at(-1) as { clients: Array<{ tokenName: string; lastSeenAt: number; inFlight: number }> };
+    const client = frame.clients.find((c) => c.tokenName === 'ro');
+    expect(client).toBeDefined();
+    expect(client?.lastSeenAt).toBeGreaterThan(0);
+    expect(client?.inFlight).toBe(0);
+
+    operator.close();
+  });
+
+  it('GET /api/mcp/tokens carries the live activity for recently seen tokens', async () => {
+    await rpc(secretOperate, 'ping');
+    const body = (await (await apiCall('/tokens')).json()) as {
+      tokens: Array<{ name: string; lastSeenAt?: number; inFlight?: number }>;
+    };
+    const op = body.tokens.find((t) => t.name === 'op');
+    expect(op?.lastSeenAt).toBeGreaterThan(0);
+    expect(op?.inFlight).toBe(0);
+    // A token never used has no live fields at all.
+    const fresh = tokens.createMcpToken({ name: 'idle-one', scope: 'readonly', profileId });
+    const body2 = (await (await apiCall('/tokens')).json()) as {
+      tokens: Array<{ name: string; lastSeenAt?: number }>;
+    };
+    expect(body2.tokens.find((t) => t.name === 'idle-one')?.lastSeenAt).toBeUndefined();
+    tokens.revokeMcpToken(fresh.token.id);
+  });
+
+  it('revoked tokens disappear from the status snapshot', async () => {
+    const created = tokens.createMcpToken({ name: 'gone-soon', scope: 'readonly', profileId });
+    // A request through the endpoint stamps the activity registry.
+    await rpc(created.secret, 'ping');
+    const snapshot1 = status.statusFrame().clients;
+    expect(snapshot1.some((c) => c.tokenName === 'gone-soon')).toBe(true);
+    tokens.revokeMcpToken(created.token.id);
+    const snapshot2 = status.statusFrame().clients;
+    expect(snapshot2.some((c) => c.tokenName === 'gone-soon')).toBe(false);
+  });
+
+  it('the audit journal filters by token', async () => {
+    const all = (await (await apiCall('/audit?limit=100')).json()) as { items: Array<{ tokenId: string }> };
+    expect(all.items.length).toBeGreaterThan(0);
+    const someTokenId = all.items[0].tokenId;
+    const filtered = (await (await apiCall(`/audit?limit=100&tokenId=${encodeURIComponent(someTokenId)}`)).json()) as {
+      items: Array<{ tokenId: string }>;
+    };
+    expect(filtered.items.length).toBeGreaterThan(0);
+    for (const item of filtered.items) expect(item.tokenId).toBe(someTokenId);
+    const none = (await (await apiCall('/audit?limit=100&tokenId=ghost')).json()) as { items: unknown[] };
+    expect(none.items).toEqual([]);
   });
 });
 

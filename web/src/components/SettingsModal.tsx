@@ -42,6 +42,8 @@ interface Props {
   showError: (msg: string) => void;
   showSuccess: (msg: string) => void;
   onClose: () => void;
+  /** Opening section override (the MCP indicator opens the modal on MCP). */
+  initialSection?: SettingsSection;
 }
 
 /**
@@ -61,9 +63,10 @@ export function SettingsModal({
   showError,
   showSuccess,
   onClose,
+  initialSection,
 }: Props) {
   const { lang, setLang, t } = useT();
-  const [section, setSection] = useState<SettingsSection>('interface');
+  const [section, setSection] = useState<SettingsSection>(initialSection ?? 'interface');
 
   // Close on Escape (✕ and overlay clicks are handled by the shared Modal).
   useEffect(() => {
