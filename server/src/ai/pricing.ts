@@ -66,7 +66,7 @@ const priceSchema = z.object({
 });
 
 const pricesFileSchema = z.object({
-  models: z.record(priceSchema).default({}),
+  models: z.record(z.string(), priceSchema).default({}),
 });
 
 function pricesFilePath(): string {

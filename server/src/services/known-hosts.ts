@@ -42,7 +42,7 @@ const hostSchema = z.object({
   fingerprint: z.string().min(1),
   addedAt: z.number(),
 });
-const storeSchema = z.object({ hosts: z.record(hostSchema).default({}) });
+const storeSchema = z.object({ hosts: z.record(z.string(), hostSchema).default({}) });
 
 let cache: Record<string, KnownHost> | null = null;
 

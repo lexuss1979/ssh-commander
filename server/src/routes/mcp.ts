@@ -27,13 +27,13 @@ mcpApiRouter.get('/tokens', (_req, res) => {
 });
 
 const createBodySchema = z.object({
-  name: z.string({ invalid_type_error: 'Имя токена должно быть строкой' }).trim()
+  name: z.string({ error: 'Имя токена должно быть строкой' }).trim()
     .min(1, 'Имя токена обязательно')
     .max(64, 'Имя токена — не длиннее 64 символов'),
   scope: z.enum(['readonly', 'operate', 'full'], {
-    errorMap: () => ({ message: 'Скоуп должен быть readonly, operate или full' }),
+    error: 'Скоуп должен быть readonly, operate или full',
   }),
-  profileId: z.string({ invalid_type_error: 'profileId должен быть строкой' }).min(1, 'Выберите сервер'),
+  profileId: z.string({ error: 'profileId должен быть строкой' }).min(1, 'Выберите сервер'),
   riskAcknowledged: z.boolean().optional(),
 });
 
@@ -70,7 +70,7 @@ mcpApiRouter.get('/approvals', (_req, res) => {
 
 const decisionSchema = z.object({
   decision: z.enum(['approve', 'reject'], {
-    errorMap: () => ({ message: 'Решение должно быть approve или reject' }),
+    error: 'Решение должно быть approve или reject',
   }),
 });
 
