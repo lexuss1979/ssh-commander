@@ -5,6 +5,7 @@ import { PROVIDERS, type AiProvider } from '../ai-providers';
 import type { AlertsSettings } from '../alerts';
 import { AiCostsPage } from '../pages/AiCostsPage';
 import { AlertsSettingsForm } from './AlertsSettingsForm';
+import { McpSection } from './McpSection';
 import { Modal } from './Modal';
 import { useT } from '../i18n';
 import type { I18nKey } from '../i18n';
@@ -22,7 +23,7 @@ const SUN_ICON = (
   </svg>
 );
 
-type SettingsSection = 'interface' | 'security' | 'ai' | 'ai-costs' | 'alerts';
+type SettingsSection = 'interface' | 'security' | 'ai' | 'ai-costs' | 'alerts' | 'mcp';
 
 const SECTIONS: Array<{ id: SettingsSection; labelKey: I18nKey }> = [
   { id: 'interface', labelKey: 'settings.sectionInterface' },
@@ -30,6 +31,7 @@ const SECTIONS: Array<{ id: SettingsSection; labelKey: I18nKey }> = [
   { id: 'ai', labelKey: 'settings.aiTitle' },
   { id: 'ai-costs', labelKey: 'app.aiCosts' },
   { id: 'alerts', labelKey: 'alerts.panelTitle' },
+  { id: 'mcp', labelKey: 'settings.sectionMcp' },
 ];
 
 interface Props {
@@ -40,6 +42,8 @@ interface Props {
   showError: (msg: string) => void;
   showSuccess: (msg: string) => void;
   onClose: () => void;
+  /** Opening section override (the MCP indicator opens the modal on MCP). */
+  initialSection?: SettingsSection;
 }
 
 /**
@@ -59,9 +63,10 @@ export function SettingsModal({
   showError,
   showSuccess,
   onClose,
+  initialSection,
 }: Props) {
   const { lang, setLang, t } = useT();
-  const [section, setSection] = useState<SettingsSection>('interface');
+  const [section, setSection] = useState<SettingsSection>(initialSection ?? 'interface');
 
   // Close on Escape (✕ and overlay clicks are handled by the shared Modal).
   useEffect(() => {
@@ -136,6 +141,7 @@ export function SettingsModal({
             />
           </section>
         )}
+        {section === 'mcp' && <McpSection showError={showError} showSuccess={showSuccess} />}
       </div>
     </Modal>
   );

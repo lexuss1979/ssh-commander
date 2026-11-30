@@ -31,26 +31,26 @@ setupRouter.get('/status', (_req, res) => {
 const setupBodySchema = z
   .object({
     password: z
-      .string({ invalid_type_error: 'Пароль должен быть строкой' })
+      .string({ error: 'Пароль должен быть строкой' })
       .min(8, 'Пароль должен быть не короче 8 символов')
       .refine((v) => !/[\r\n]/.test(v), 'Пароль не может содержать перевод строки'),
     aiApiKey: z
-      .string({ invalid_type_error: 'Ключ API должен быть строкой' })
+      .string({ error: 'Ключ API должен быть строкой' })
       .trim()
       .refine((v) => !v || !/\s/.test(v), 'Ключ API не может содержать пробелы или переводы строк')
       .optional(),
     aiProvider: z
       .enum(['deepseek', 'openai', 'opencode-go', 'custom'], {
-        errorMap: () => ({ message: 'Провайдер должен быть deepseek, openai, opencode-go или custom' }),
+        error: 'Провайдер должен быть deepseek, openai, opencode-go или custom',
       })
       .optional(),
     aiApiBase: z
-      .string({ invalid_type_error: 'Base URL должен быть строкой' })
+      .string({ error: 'Base URL должен быть строкой' })
       .trim()
       .refine((v) => !v || /^https?:\/\//i.test(v), 'Base URL должен начинаться с http:// или https://')
       .optional(),
     aiModel: z
-      .string({ invalid_type_error: 'Модель должна быть строкой' })
+      .string({ error: 'Модель должна быть строкой' })
       .trim()
       .refine((v) => !v || !/\s/.test(v), 'Модель не может содержать пробелы')
       .optional(),

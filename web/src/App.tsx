@@ -24,6 +24,8 @@ import { AgentPage } from './pages/AgentPage';
 import { ProfileModal } from './components/ProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { AlertsBell } from './components/AlertsBell';
+import { McpApprovals } from './components/McpApprovals';
+import { McpStatusIndicator } from './components/McpStatusIndicator';
 import { useT } from './i18n';
 import type { I18nKey } from './i18n';
 
@@ -124,8 +126,10 @@ export default function App() {
   const [hostTerminalRequest, setHostTerminalRequest] = useState<{ cwd: string } | null>(null);
   const [showProfiles, setShowProfiles] = useState(false);
   // The "Settings" modal (gear in the sidebar footer) — no keep-alive:
-  // mounted on open, sections fetch fresh data themselves.
+  // mounted on open, sections fetch fresh data themselves. settingsSection
+  // picks the opening section (the MCP indicator jumps straight to MCP).
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<'default' | 'mcp'>('default');
   const [toast, setToast] = useState<{ message: string; kind: 'error' | 'success' } | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -552,6 +556,12 @@ export default function App() {
       <aside className="sidebar">
         <div className="sidebar-head">
           <div className="logo">ssh-commander</div>
+          <McpStatusIndicator
+            onOpenSettings={() => {
+              setSettingsSection('mcp');
+              setShowSettings(true);
+            }}
+          />
           <AlertsBell
             alerts={activeAlerts}
             settings={alertsSettings}
@@ -862,9 +872,17 @@ export default function App() {
           onSaveAlertsSettings={handleAlertsSettingsSaved}
           showError={showError}
           showSuccess={showSuccess}
-          onClose={() => setShowSettings(false)}
+          onClose={() => {
+            setShowSettings(false);
+            setSettingsSection('default');
+          }}
+          initialSection={settingsSection === 'mcp' ? 'mcp' : undefined}
         />
       )}
+
+      {/* Pending MCP approvals (docs/mcp-plan.md): a floating panel fed by
+          the /ws/mcp socket; renders nothing while the list is empty. */}
+      <McpApprovals showError={showError} />
 
       {toastView}
     </div>

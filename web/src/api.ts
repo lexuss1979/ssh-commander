@@ -1371,3 +1371,68 @@ export function formatRelativeDate(ms: number): string {
   return formatDate(ms);
 }
 
+
+// ── MCP server management (docs/mcp-plan.md) ────────────────────────────────
+
+/** A stored MCP token — the secret itself is never returned after creation. */
+export interface McpToken {
+  id: string;
+  name: string;
+  scope: 'readonly' | 'operate' | 'full';
+  profileId: string;
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+export function fetchMcpTokens(): Promise<{ tokens: McpToken[] }> {
+  return api('/api/mcp/tokens');
+}
+
+export function createMcpToken(input: {
+  name: string;
+  scope: McpToken['scope'];
+  profileId: string;
+  riskAcknowledged?: boolean;
+}): Promise<{ token: McpToken; secret: string }> {
+  return api('/api/mcp/tokens', { method: 'POST', body: JSON.stringify(input) });
+}
+
+export function revokeMcpToken(id: string): Promise<void> {
+  return api(`/api/mcp/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export interface McpAuditEntry {
+  id: string;
+  ts: number;
+  tokenName: string;
+  scope: McpToken['scope'];
+  profileId: string;
+  tool: string;
+  status: 'ok' | 'error' | 'rejected' | 'timeout' | 'forbidden' | 'no_operator' | 'busy';
+  approved?: boolean;
+  durationMs: number;
+}
+
+export function fetchMcpAudit(limit = 50, tokenId?: string): Promise<{ items: McpAuditEntry[] }> {
+  const filter = tokenId ? `&tokenId=${encodeURIComponent(tokenId)}` : '';
+  return api(`/api/mcp/audit?limit=${limit}${filter}`);
+}
+
+export interface McpPendingItem {
+  id: string;
+  tokenName: string;
+  scope: McpToken['scope'];
+  tool: string;
+  args: Record<string, unknown>;
+  profileId: string;
+  profileName: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export function decideMcpApproval(id: string, decision: 'approve' | 'reject'): Promise<void> {
+  return api(`/api/mcp/approvals/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    body: JSON.stringify({ decision }),
+  });
+}

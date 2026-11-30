@@ -279,7 +279,7 @@ dbRouter.get('/table-detail', async (req, res) => {
 });
 
 const querySchema = dbConnectionInputSchema.pick({ profileId: true }).extend({
-  connectionId: z.string({ required_error: 'Укажите подключение' }).min(1, 'Укажите подключение'),
+  connectionId: z.string({ error: 'Укажите подключение' }).min(1, 'Укажите подключение'),
   database: dbNameSchema,
   // Limit in bytes, not characters: zod .max() counts UTF-16 code points and
   // would let a multibyte query longer than 64 KB through.

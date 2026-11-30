@@ -28,6 +28,23 @@ export type AiProvider = 'deepseek' | 'openai' | 'opencode-go' | 'custom';
 export const OPENCODE_GO_API_BASE = 'https://opencode.ai/zen/go/v1';
 export const OPENCODE_GO_MODEL = 'glm-5.3-flash';
 
+/** MCP token scope (docs/mcp-plan.md): what a coding agent may do. */
+export type McpTokenScope = 'readonly' | 'operate' | 'full';
+
+/** A stored MCP token — only the sha256 hash, the secret itself is shown once. */
+export interface McpTokenEntry {
+  id: string;
+  /** User-chosen label ("Claude Code on the laptop"). */
+  name: string;
+  /** sha256 hex of the raw `sc_mcp_…` secret. */
+  tokenHash: string;
+  scope: McpTokenScope;
+  /** The single server the token may touch. */
+  profileId: string;
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
 export interface AppSettings {
   /** Optional: a seed with only the AI key set writes the AI fields without
    * a password, and onboarding stays available (appends the hash via merge). */
@@ -40,7 +57,19 @@ export interface AppSettings {
   aiApiBase?: string;
   /** Agent model: a provider preset without a model does not work. */
   aiModel?: string;
+  /** MCP server tokens (docs/mcp-plan.md); empty/absent — no external access. */
+  mcpTokens?: McpTokenEntry[];
 }
+
+const mcpTokenSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  tokenHash: z.string().min(1),
+  scope: z.enum(['readonly', 'operate', 'full']),
+  profileId: z.string().min(1),
+  createdAt: z.number().int().nonnegative(),
+  lastUsedAt: z.number().int().nonnegative().optional(),
+});
 
 const settingsSchema = z.object({
   passwordHash: z.string().min(1).optional(),
@@ -48,6 +77,7 @@ const settingsSchema = z.object({
   aiApiKey: z.string().optional(),
   aiApiBase: z.string().optional(),
   aiModel: z.string().optional(),
+  mcpTokens: z.array(mcpTokenSchema).optional(),
 });
 
 // undefined — not read yet; null — no file (or a broken one → corrupt = true).

@@ -7,9 +7,7 @@ import { sanitizeMessages } from './messages.js';
 import { buildPlanRequestMessages, toolsForRequest } from './plan.js';
 import { isAutoRunnable } from './tools.js';
 import { needsApproval, type AgentApprovalMode } from './approval.js';
-import { checkReadOnlyCommand } from './guard.js';
-import { redactDockerEnv, redactSecrets } from './redact.js';
-import { readMemory, writeMemory, memoryPromptBlock } from './memory.js';
+import { memoryPromptBlock } from './memory.js';
 import { isSearchConfigured, searchWeb, type WebSearchUsage } from './web-search.js';
 import { computeCostUsd } from './pricing.js';
 import { recordUsage, usageTotalsByDialogue } from './usage.js';
@@ -28,36 +26,8 @@ import {
   extractSuggestion,
 } from './suggest.js';
 import { aiStr } from './strings.js';
-import { exec, withSftp } from '../ssh/manager.js';
-import {
-  readFile as sftpReadFile,
-  readdir as sftpReaddir,
-  writeFile as sftpWriteFile,
-  stat as sftpStat,
-} from '../ssh/sftp.js';
-import type { ExecResult, Profile } from '../types.js';
-import {
-  inspect,
-  listContainers,
-  listImages,
-  listNetworks,
-  listVolumes,
-  containerAction,
-  pullImage,
-  removeImage,
-  runContainer,
-  dockerExec,
-} from '../services/docker.js';
-import { runSecurityAudit } from '../services/security-audit.js';
-import {
-  assertNavigablePath,
-  clampAgentLimit,
-  diskUsageSnapshot,
-  formatAgentDiskUsage,
-  normalizeDiskPath,
-  precheckNavigableDir,
-  topFiles,
-} from '../services/disk-usage.js';
+import { runServerTool, truncateToolOutput } from './tool-run.js';
+import type { Profile } from '../types.js';
 import { getProfile, listProfiles } from '../profiles.js';
 import {
   attachProfileToDialogue,
@@ -76,13 +46,12 @@ import {
   type QueuedAgentMessage,
 } from './dialogues.js';
 
-const MAX_TOOL_OUTPUT = 12000;
-
 // Cap on web_search calls per loop run (each call is up to
 // MAX_USES_PER_CALL actual searches on the API side). The overall agent
 // step limit (AI_MAX_STEPS) also bounds this, but search is a paid
 // network call — keep a separate ceiling.
 const MAX_SEARCH_CALLS_PER_RUN = 10;
+
 
 type WsMessage = Record<string, unknown>;
 
@@ -1118,28 +1087,10 @@ export class AgentSession {
    * and the dialogue persist. That is why secret redaction (ai/redact.ts)
    * happens here too, and strictly BEFORE truncation: a truncated PEM block
    * loses its trailing `-----END`, the marker it is recognized by.
+   * The implementation is shared with the MCP server (ai/tool-run.ts).
    */
   private truncate(text: string): { output: string; truncated: boolean } {
-    const safe = redactSecrets(text, this.lang);
-    if (safe.length <= MAX_TOOL_OUTPUT) return { output: safe, truncated: false };
-    return {
-      output: `${safe.slice(0, MAX_TOOL_OUTPUT)}\n\n${aiStr(this.lang, 'outputTruncated', { n: MAX_TOOL_OUTPUT })}`,
-      truncated: true,
-    };
-  }
-
-  /**
-   * Format a shell exec result for the model: the exit code is always
-   * included, and a non-zero code is reported as an error so the model
-   * sees the failure instead of a silent "ok".
-   */
-  private execToolResult(result: ExecResult): { status: 'ok' | 'error'; output: string; truncated: boolean } {
-    const body = [result.stdout, result.stderr].filter(Boolean).join('\n') || aiStr(this.lang, 'emptyOutput');
-    const output = `${body}\n(exit code: ${result.code ?? 'unknown'})`;
-    if (result.code !== 0) {
-      return { status: 'error', ...this.truncate(`${aiStr(this.lang, 'commandFailed')}\n${output}`) };
-    }
-    return { status: 'ok', ...this.truncate(output) };
+    return truncateToolOutput(text, this.lang);
   }
 
   /** list_servers output: all profiles without secrets + whether attached to the dialogue. */
@@ -1195,6 +1146,13 @@ export class AgentSession {
     return { status: 'ok', ...this.truncate(output) };
   }
 
+  /**
+   * Tool dispatch. The session-bound tools (`list_servers`,
+   * `connect_server`, `web_search` — dialogue state, paid search) are handled
+   * here; every server-addressed tool is executed by the shared runner
+   * (ai/tool-run.ts) — the same code path as the MCP server, with the same
+   * allow-list guard, redaction and output caps.
+   */
   private async runTool(
     name: string,
     args: Record<string, unknown>,
@@ -1241,194 +1199,11 @@ export class AgentSession {
         return { status: 'error', output: resolved.error, truncated: false };
       }
       const profile = resolved.profile;
-      switch (name) {
-        case 'exec_readonly': {
-          const command = String(args.command ?? '');
-          const guard = checkReadOnlyCommand(command);
-          if (!guard.ok) {
-            return { status: 'error', output: `${aiStr(this.lang, 'rejectedPrefix')}: ${guard.reason}`, truncated: false };
-          }
-          const result = await exec(profile, command, { timeoutMs: 60000 });
-          return this.execToolResult(result);
-        }
-        case 'exec': {
-          const command = String(args.command ?? '');
-          const result = await exec(profile, command, { timeoutMs: 120000 });
-          return this.execToolResult(result);
-        }
-        case 'read_file': {
-          const path = String(args.path ?? '');
-          const stat = await withSftp(profile, (sftp) => sftpStat(sftp, path));
-          if ((stat.size ?? 0) > 256 * 1024) {
-            return { status: 'error', output: aiStr(this.lang, 'fileTooLarge'), truncated: false };
-          }
-          const content = await withSftp(profile, (sftp) => sftpReadFile(sftp, path, 'utf8'));
-          return { status: 'ok', ...this.truncate(content) };
-        }
-        case 'read_memory': {
-          const content = readMemory(profile.id, this.lang);
-          return {
-            status: 'ok',
-            ...this.truncate(content ?? aiStr(this.lang, 'memoryAbsent')),
-          };
-        }
-        case 'write_memory': {
-          // The prompt forbids writing secrets to memory, but that is only an
-          // instruction: MEMORY.md outlives the session and is loaded into the
-          // context on every start, so the content goes through the same
-          // redaction.
-          const content = redactSecrets(String(args.content ?? ''), this.lang);
-          if (!content.trim()) {
-            return { status: 'error', output: aiStr(this.lang, 'memoryEmptyContent'), truncated: false };
-          }
-          const { bytes } = writeMemory(profile.id, content, this.lang);
-          return { status: 'ok', output: aiStr(this.lang, 'memoryUpdated', { n: bytes }), truncated: false };
-        }
-        case 'list_dir': {
-          const path = String(args.path ?? '/');
-          const entries = await withSftp(profile, (sftp) => sftpReaddir(sftp, path));
-          const lines = entries.map((e) => {
-            const a = e.attrs;
-            const isDir = (a.mode & 0o170000) === 0o040000;
-            return `${isDir ? 'd' : '-'} ${a.size ?? 0}\t${e.filename}`;
-          });
-          const output = lines.length ? lines.join('\n') : aiStr(this.lang, 'dirEmpty');
-          return { status: 'ok', ...this.truncate(output) };
-        }
-        case 'write_file': {
-          const path = String(args.path ?? '');
-          const content = String(args.content ?? '');
-          await withSftp(profile, (sftp) => sftpWriteFile(sftp, path, content));
-          return { status: 'ok', output: aiStr(this.lang, 'fileWritten', { path, n: content.length }), truncated: false };
-        }
-        case 'docker_ps': {
-          const containers = await listContainers(profile);
-          const lines = containers.map((c) =>
-            `${String(c.ID ?? c.ContainerID ?? '').slice(0, 12)} ${String(c.Image ?? '')} ${String(c.Status ?? '')} ${String(c.Names ?? '')}`,
-          );
-          return { status: 'ok', ...this.truncate(lines.join('\n') || aiStr(this.lang, 'noContainers')) };
-        }
-        case 'docker_logs': {
-          const id = String(args.containerId ?? '');
-          const tail = String(args.tail ?? '100');
-          const result = await dockerExec(profile, ['logs', '--tail', tail, id], { timeoutMs: 60000 });
-          const output = [result.stdout, result.stderr].filter(Boolean).join('\n') || aiStr(this.lang, 'noLogs');
-          return { status: 'ok', ...this.truncate(output) };
-        }
-        case 'docker_inspect': {
-          const target = String(args.target ?? '');
-          const data = await inspect(profile, target);
-          // Env values are redacted structurally, before any text matching:
-          // `docker inspect` is the densest source of foreign secrets (the
-          // app's entire .env in one piece), and variable names are more
-          // reliable than regex.
-          const safe = redactDockerEnv(data, this.lang);
-          return { status: 'ok', ...this.truncate(JSON.stringify(safe, null, 2)) };
-        }
-        case 'security_audit': {
-          const sections = Array.isArray(args.sections)
-            ? args.sections.map(String)
-            : undefined;
-          // privileged is set by the server, not trusted from the model: root
-          // checks run only when the user entered a sudo password in the UI
-          // (it lives in the session and is unavailable to the model). The
-          // password is taken for the target server.
-          const sudoPassword = this.sudoPasswords.get(profile.id);
-          const output = await runSecurityAudit(profile, {
-            sections,
-            privileged: sudoPassword != null,
-            sudoPassword,
-            lang: this.lang,
-          });
-          return { status: 'ok', ...this.truncate(output) };
-        }
-        case 'disk_usage': {
-          // The du/find commands are assembled by the service from a
-          // validated path (shq) — no arbitrary shell reaches the tool, the
-          // exec_readonly allow-list is not involved (same as security_audit).
-          // A path outside the navigation rules is a regular tool_result with
-          // text — the loop keeps going.
-          let path: string;
-          try {
-            path = assertNavigablePath(normalizeDiskPath(String(args.path ?? '/')));
-          } catch (err) {
-            return { status: 'error', output: String((err as Error).message), truncated: false };
-          }
-          const limit = clampAgentLimit(args.limit);
-          // One precheck for both calls (otherwise two independent SFTP-stats
-          // per tool call); transport/permissions are a regular tool_result,
-          // the loop keeps going.
-          try {
-            await precheckNavigableDir(profile, path);
-          } catch (err) {
-            return { status: 'error', output: String((err as Error).message), truncated: false };
-          }
-          const skipPrecheck = { skipPrecheck: true };
-          // Directories are the main result; files on failure (no find/stat)
-          // degrade to an explanatory line, without failing the whole tool.
-          const [snap, files] = await Promise.allSettled([
-            diskUsageSnapshot(profile, path, skipPrecheck),
-            topFiles(profile, path, limit, skipPrecheck),
-          ]);
-          if (snap.status === 'rejected') {
-            return { status: 'error', output: String((snap.reason as Error).message), truncated: false };
-          }
-          if (files.status === 'rejected') {
-            return {
-              status: 'ok',
-              ...this.truncate(
-                formatAgentDiskUsage(
-                  path,
-                  snap.value,
-                  [],
-                  limit,
-                  aiStr(this.lang, 'diskFilesUnavailable', { message: (files.reason as Error).message }),
-                  this.lang,
-                ),
-              ),
-            };
-          }
-          return {
-            status: 'ok',
-            ...this.truncate(formatAgentDiskUsage(path, snap.value, files.value.files, limit, undefined, this.lang)),
-          };
-        }
-        case 'docker_action': {
-          const action = String(args.action ?? '');
-          const target = String(args.target ?? '');
-          let output = '';
-          switch (action) {
-            case 'start':
-            case 'stop':
-            case 'restart':
-              output = await containerAction(profile, action, target);
-              break;
-            case 'rm':
-              output = await containerAction(profile, 'rm', target);
-              break;
-            case 'pull':
-              output = await pullImage(profile, String(args.image ?? ''));
-              break;
-            case 'rmi':
-              output = await removeImage(profile, target);
-              break;
-            case 'run':
-              output = await runContainer(profile, {
-                image: String(args.image ?? ''),
-                name: args.name ? String(args.name) : undefined,
-                ports: Array.isArray(args.ports) ? args.ports.map(String) : [],
-                env: Array.isArray(args.env) ? args.env.map(String) : [],
-                command: args.command ? String(args.command) : undefined,
-              });
-              break;
-            default:
-              return { status: 'error', output: aiStr(this.lang, 'unknownDockerAction', { action }), truncated: false };
-          }
-          return { status: 'ok', output: output || aiStr(this.lang, 'done'), truncated: false };
-        }
-        default:
-          return { status: 'error', output: aiStr(this.lang, 'unknownTool', { name }), truncated: false };
-      }
+      return await runServerTool(
+        { profile, lang: this.lang, sudoPassword: this.sudoPasswords.get(profile.id) },
+        name,
+        args,
+      );
     } catch (err) {
       const msg = String((err as Error).message ?? err);
       return { status: 'error', output: `${aiStr(this.lang, 'errorPrefix')}: ${msg}`, truncated: false };
