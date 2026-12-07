@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatRelativeDate, formatUsd } from '../api';
 import type { AgentApprovalMode } from '../api';
 import type {
@@ -14,6 +14,8 @@ import { Markdown } from '../components/Markdown';
 import { AgentAccessConfirm } from '../components/AgentAccessConfirm';
 import { Modal } from '../components/Modal';
 import { TipBanner } from '../components/TipBanner';
+import { groupTurnTraces } from '../agent-trace';
+import type { TurnTraces } from '../agent-trace';
 import { useT } from '../i18n';
 import type { I18nKey, I18nParams } from '../i18n';
 import { markTipSeen } from '../tips';
@@ -358,6 +360,15 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     else cardRefs.current.delete(callId);
   }, []);
 
+  // One user turn — one trace: the agent answers in several model steps, each
+  // with its own tool_calls, and a per-message trace produced a stack of
+  // "2 actions · 2 actions · 1 action" headers. The calls of a turn are merged
+  // into the group of its first message with calls (see web/src/agent-trace.ts).
+  const turnTraces = useMemo<TurnTraces<ToolCallView>>(
+    () => groupTurnTraces<ToolCallView, ChatMessageView>(messages),
+    [messages],
+  );
+
   // The decision on a mutating call: the single place is the pinned bar by
   // the input field. callId is remembered before tool_result so the buttons
   // do not flicker.
@@ -375,11 +386,11 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
 
   const scrollToCard = useCallback(
     (callId: string) => {
-      // The row of a collapsed trace is not visible — expand its turn first
-      // (the element itself stays mounted, so no remount is involved).
-      const owner = messages.find((m) => m.toolCalls?.some((tc) => tc.callId === callId));
-      if (owner) {
-        setOpenTraces((prev) => (prev.has(owner.id) ? prev : new Set(prev).add(owner.id)));
+      // The row of a collapsed trace is not visible — expand the group of its
+      // turn first (the element itself stays mounted, no remount is involved).
+      const ownerId = turnTraces.owners.get(callId);
+      if (ownerId !== undefined) {
+        setOpenTraces((prev) => (prev.has(ownerId) ? prev : new Set(prev).add(ownerId)));
       }
       // Two frames: the first paints the expanded group, the second scrolls.
       requestAnimationFrame(() => {
@@ -388,7 +399,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
         });
       });
     },
-    [messages],
+    [turnTraces],
   );
 
   const toggleTrace = useCallback((messageId: number) => {
@@ -1337,40 +1348,49 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
               <p className="muted">{t('agent.emptyHintFeatures')}</p>
             </div>
           )}
-          {messages.map((m) => (
-            m.role === 'notice' ? (
-              <div key={m.id} className="agent-context-notice" role="status" aria-label={t('agent.serviceNotice')}>
-                {m.content}
-              </div>
-            ) : <div key={m.id} className={`chat-row ${m.role}`}>
-              {m.content && (
-                <div className="bubble">
-                  <Markdown
-                    content={m.content}
-                    onInsertSql={sqlInsertEnabled && onSqlInsert ? handleSqlInsert : undefined}
-                  />
-                  {m.role === 'assistant' && !m.streaming && (
-                    <button
-                      className={`copy-bubble-btn ${copiedId === m.id ? 'copied' : ''}`}
-                      onClick={() => handleCopyMessage(m)}
-                      title={t('agent.copyTitle')}
-                    >
-                      {copiedId === m.id ? <CheckIcon /> : <CopyIcon />}
-                    </button>
-                  )}
+          {messages.map((m) => {
+            if (m.role === 'notice') {
+              return (
+                <div key={m.id} className="agent-context-notice" role="status" aria-label={t('agent.serviceNotice')}>
+                  {m.content}
                 </div>
-              )}
-              {m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0 && (
-                <TraceGroup
-                  tools={m.toolCalls}
-                  expanded={openTraces.has(m.id)}
-                  onToggle={() => toggleTrace(m.id)}
-                  decidedCalls={decidedCalls}
-                  registerStep={registerCard}
-                />
-              )}
-            </div>
-          ))}
+              );
+            }
+            // A step whose calls were merged into the trace of the turn may have
+            // no text of its own — an empty row would only add a gap.
+            const trace = m.role === 'assistant' ? turnTraces.groups.get(m.id) : undefined;
+            if (!m.content && !trace) return null;
+            return (
+              <div key={m.id} className={`chat-row ${m.role}`}>
+                {m.content && (
+                  <div className="bubble">
+                    <Markdown
+                      content={m.content}
+                      onInsertSql={sqlInsertEnabled && onSqlInsert ? handleSqlInsert : undefined}
+                    />
+                    {m.role === 'assistant' && !m.streaming && (
+                      <button
+                        className={`copy-bubble-btn ${copiedId === m.id ? 'copied' : ''}`}
+                        onClick={() => handleCopyMessage(m)}
+                        title={t('agent.copyTitle')}
+                      >
+                        {copiedId === m.id ? <CheckIcon /> : <CopyIcon />}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {trace && (
+                  <TraceGroup
+                    tools={trace}
+                    expanded={openTraces.has(m.id)}
+                    onToggle={() => toggleTrace(m.id)}
+                    decidedCalls={decidedCalls}
+                    registerStep={registerCard}
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {messageQueue.length > 0 && (
