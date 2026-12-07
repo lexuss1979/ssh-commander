@@ -14,6 +14,10 @@
 
 export interface TraceCallLike {
   callId: string;
+  /** Tool name — for the live activity line. */
+  name?: string;
+  /** Call status — for the counts and the live activity line. */
+  status?: string;
 }
 
 export interface TraceMessageLike<C extends TraceCallLike> {
@@ -69,4 +73,51 @@ export function groupTurnTraces<C extends TraceCallLike, M extends TraceMessageL
   }
 
   return { groups, owners };
+}
+
+export interface TraceCounts {
+  total: number;
+  done: number;
+  failed: number;
+  rejected: number;
+  /** Pending calls that still wait for an answer — an approved one is already executing. */
+  waiting: number;
+}
+
+/** The summary line of a group; "waiting" excludes calls the user already decided on. */
+export function traceCounts<C extends TraceCallLike>(
+  tools: C[],
+  decided: ReadonlySet<string>,
+): TraceCounts {
+  const counts: TraceCounts = { total: tools.length, done: 0, failed: 0, rejected: 0, waiting: 0 };
+  for (const tool of tools) {
+    if (tool.status === 'ok') counts.done += 1;
+    else if (tool.status === 'error') counts.failed += 1;
+    else if (tool.status === 'rejected') counts.rejected += 1;
+    else if (tool.status === 'pending' && !decided.has(tool.callId)) counts.waiting += 1;
+  }
+  return counts;
+}
+
+/** What the header says is happening now: a call in flight, or plain work. */
+export type TraceActivity = { kind: 'busy' } | { kind: 'tool'; name: string };
+
+/**
+ * The live operation of a running group. A call in flight names itself; while
+ * the model composes the next step there is no call, only "working". A call
+ * that waits for the user is not activity — the header already shows that.
+ */
+export function traceActivity<C extends TraceCallLike>(
+  tools: C[],
+  live: boolean,
+  decided: ReadonlySet<string>,
+): TraceActivity | null {
+  if (!live) return null;
+  const last = tools[tools.length - 1];
+  if (!last) return null;
+  if (last.status === 'running') return { kind: 'tool', name: last.name ?? '' };
+  if (last.status === 'pending') {
+    return decided.has(last.callId) ? { kind: 'tool', name: last.name ?? '' } : null;
+  }
+  return { kind: 'busy' };
 }

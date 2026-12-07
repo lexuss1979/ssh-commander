@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 // The agent trace grouping — pure TypeScript without React/DOM, covered by the
 // server runner directly (the chart-spec.test.ts precedent).
-import { groupTurnTraces } from '../../web/src/agent-trace.js';
+import { groupTurnTraces, traceActivity, traceCounts } from '../../web/src/agent-trace.js';
 
 interface Call {
   callId: string;
@@ -125,5 +125,53 @@ describe('groupTurnTraces', () => {
 
     expect([...traces.groups.keys()]).toEqual([2]);
     expect(ids(traces.groups.get(2))).toEqual(['a', 'b']);
+  });
+});
+
+describe('traceCounts', () => {
+  it('counts statuses and keeps decided pending calls out of "waiting"', () => {
+    const calls = [
+      { callId: 'a', status: 'ok' },
+      { callId: 'b', status: 'error' },
+      { callId: 'c', status: 'rejected' },
+      { callId: 'd', status: 'pending' },
+      { callId: 'e', status: 'pending' },
+      { callId: 'f', status: 'running' },
+    ];
+    const counts = traceCounts(calls, new Set(['e']));
+
+    expect(counts).toEqual({ total: 6, done: 1, failed: 1, rejected: 1, waiting: 1 });
+  });
+});
+
+describe('traceActivity', () => {
+  const running = { callId: 'a', name: 'read_file', status: 'running' };
+
+  it('names the call in flight', () => {
+    expect(traceActivity([running], true, new Set())).toEqual({ kind: 'tool', name: 'read_file' });
+  });
+
+  it('is plain work when no call runs', () => {
+    const done = { callId: 'a', name: 'read_file', status: 'ok' };
+    expect(traceActivity([done], true, new Set())).toEqual({ kind: 'busy' });
+  });
+
+  it('waits for the user instead of claiming activity', () => {
+    const pending = { callId: 'a', name: 'exec', status: 'pending' };
+    expect(traceActivity([pending], true, new Set())).toBeNull();
+  });
+
+  it('an approved call is already executing', () => {
+    const pending = { callId: 'a', name: 'exec', status: 'pending' };
+    expect(traceActivity([pending], true, new Set(['a']))).toEqual({ kind: 'tool', name: 'exec' });
+  });
+
+  it('a settled group has no activity', () => {
+    const done = { callId: 'a', name: 'read_file', status: 'ok' };
+    expect(traceActivity([done], false, new Set())).toBeNull();
+  });
+
+  it('an empty group has no activity', () => {
+    expect(traceActivity([], true, new Set())).toBeNull();
   });
 });

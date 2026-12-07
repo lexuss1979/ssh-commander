@@ -14,7 +14,7 @@ import { Markdown } from '../components/Markdown';
 import { AgentAccessConfirm } from '../components/AgentAccessConfirm';
 import { Modal } from '../components/Modal';
 import { TipBanner } from '../components/TipBanner';
-import { groupTurnTraces } from '../agent-trace';
+import { groupTurnTraces, traceActivity, traceCounts } from '../agent-trace';
 import type { TurnTraces } from '../agent-trace';
 import { useT } from '../i18n';
 import type { I18nKey, I18nParams } from '../i18n';
@@ -368,6 +368,19 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     () => groupTurnTraces<ToolCallView, ChatMessageView>(messages),
     [messages],
   );
+
+  // The group of the current turn is the live one: while the agent runs, its
+  // header shows the operation in progress. The scan stops at the last user
+  // message, so a finished turn never claims to be working.
+  const liveTraceId = useMemo(() => {
+    if (!running) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i];
+      if (message.role === 'user') break;
+      if (turnTraces.groups.has(message.id)) return message.id;
+    }
+    return null;
+  }, [messages, running, turnTraces]);
 
   // The decision on a mutating call: the single place is the pinned bar by
   // the input field. callId is remembered before tool_result so the buttons
@@ -1385,6 +1398,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
                     expanded={openTraces.has(m.id)}
                     onToggle={() => toggleTrace(m.id)}
                     decidedCalls={decidedCalls}
+                    live={liveTraceId === m.id}
                     registerStep={registerCard}
                   />
                 )}
@@ -1720,6 +1734,26 @@ const TOOL_LABEL_KEYS: Record<string, I18nKey> = {
   list_servers: 'agent.tool.listServers',
 };
 
+// The short "what is happening now" verb of the trace header: the live line
+// needs movement, not a tool name — "reading a file", not "Read file".
+const TOOL_ACTIVITY_KEYS: Record<string, I18nKey> = {
+  exec: 'agent.actExec',
+  exec_readonly: 'agent.actExec',
+  read_file: 'agent.actReadFile',
+  write_file: 'agent.actWriteFile',
+  list_dir: 'agent.actListDir',
+  read_memory: 'agent.actReadMemory',
+  write_memory: 'agent.actWriteMemory',
+  docker_ps: 'agent.actDocker',
+  docker_logs: 'agent.actDockerLogs',
+  docker_inspect: 'agent.actDocker',
+  docker_action: 'agent.actDocker',
+  web_search: 'agent.actSearch',
+  security_audit: 'agent.actAudit',
+  list_servers: 'agent.actServers',
+  connect_server: 'agent.actServers',
+};
+
 // Human-readable label of a call; connect_server — a question card about the
 // target server (it arrives in the server field of the event, which is not
 // attached yet; fallback — args.server).
@@ -1845,25 +1879,19 @@ function TraceIcon({ name }: { name: string }) {
 // compact rows on demand. The pinned PendingBar stays the only decision
 // point — a pending call is an ordinary row whose state is carried by the
 // colour of its status, not by a separate card.
-function TraceGroup({ tools, expanded, onToggle, decidedCalls, registerStep }: {
+function TraceGroup({ tools, expanded, onToggle, decidedCalls, live, registerStep }: {
   tools: ToolCallView[];
   expanded: boolean;
   onToggle: () => void;
   /** Calls whose decision was already sent — the row shows "running" until the result. */
   decidedCalls: Set<string>;
+  /** The agent is working on this group right now — show what exactly. */
+  live: boolean;
   registerStep: (callId: string, el: HTMLDivElement | null) => void;
 }) {
   const { t } = useT();
-  let done = 0;
-  let failed = 0;
-  let rejected = 0;
-  let waiting = 0;
-  for (const tool of tools) {
-    if (tool.status === 'ok') done += 1;
-    else if (tool.status === 'error') failed += 1;
-    else if (tool.status === 'rejected') rejected += 1;
-    else if (tool.status === 'pending') waiting += 1;
-  }
+  const counts = traceCounts(tools, decidedCalls);
+  const liveActivity = traceActivity(tools, live, decidedCalls);
 
   return (
     <div className={`trace${expanded ? ' open' : ' collapsed'}`}>
@@ -1875,20 +1903,31 @@ function TraceGroup({ tools, expanded, onToggle, decidedCalls, registerStep }: {
         onClick={onToggle}
       >
         <span className="trace-chev"><ChevronDownIcon /></span>
-        <span className="trace-count">{t('agent.traceActions', tools.length)}</span>
+        <span className="trace-count">{t('agent.traceActions', counts.total)}</span>
         <span className="trace-meta">
-          {t('agent.traceDone', done)}
-          {failed > 0 && (
+          {t('agent.traceDone', counts.done)}
+          {counts.failed > 0 && (
             <>
               {' · '}
-              <span className="trace-err">{t('agent.traceErrors', failed)}</span>
+              <span className="trace-err">{t('agent.traceErrors', counts.failed)}</span>
             </>
           )}
-          {rejected > 0 && ` · ${t('agent.traceRejected', rejected)}`}
-          {waiting > 0 && (
+          {counts.rejected > 0 && ` · ${t('agent.traceRejected', counts.rejected)}`}
+          {counts.waiting > 0 && (
             <span className="trace-wait">{` · ${t('agent.traceWaiting')}`}</span>
           )}
         </span>
+        {liveActivity && (
+          <span className="trace-activity">
+            <span className="trace-pulse" />
+            <span className="trace-activity-label">
+              {liveActivity.kind === 'tool'
+                ? t(TOOL_ACTIVITY_KEYS[liveActivity.name] ?? 'agent.actBusy')
+                : t('agent.actBusy')}
+            </span>
+            <span className="trace-dots" aria-hidden><i /><i /><i /></span>
+          </span>
+        )}
         <span className="trace-hint">{expanded ? t('agent.traceHide') : t('agent.traceShow')}</span>
       </button>
       <div className="trace-steps">
