@@ -518,6 +518,22 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     };
   }, [profile.id]);
 
+  // A finished reply is presented from its beginning: streaming follows the
+  // bottom, so a long answer would otherwise be read from its middle. Once the
+  // run ends, a reply taller than the pane is scrolled up to its first line —
+  // but only if the reader is still following; a manual scroll wins.
+  const revealAnswer = useCallback(() => {
+    const list = listRef.current;
+    if (!list || !atBottomRef.current) return;
+    const rows = list.querySelectorAll<HTMLElement>('.chat-row.assistant');
+    const row = rows[rows.length - 1];
+    // A reply that fits the pane is already fully visible.
+    if (!row || row.offsetHeight <= list.clientHeight) return;
+    atBottomRef.current = false;
+    const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+    list.scrollTo({ top, behavior: 'smooth' });
+  }, []);
+
   // WS connection and history load for the selected dialogue.
   useEffect(() => {
     if (!activeDialogueId) return;
@@ -712,6 +728,9 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
           if (msg.note && !stepLimit) {
             setMessages((prev) => [...prev, { id: nextId++, role: 'assistant', content: `⚠️ ${String(msg.note)}` }]);
           }
+          // Two frames: the final message commits first, then the reveal
+          // measures the finished reply.
+          requestAnimationFrame(() => requestAnimationFrame(revealAnswer));
           void refreshDialogues();
           break;
         }
@@ -776,6 +795,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     finalizeAssistant,
     addToolCard,
     updateTool,
+    revealAnswer,
     showError,
     refreshDialogues,
   ]);
@@ -795,7 +815,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
       const el = listRef.current;
       if (el && atBottomRef.current) el.scrollTop = el.scrollHeight;
     });
-  }, [messages]);
+  }, [messages, running]);
 
   // The rAF outlives the effect on unmount.
   useEffect(() => () => cancelAnimationFrame(followFrameRef.current), []);
@@ -2096,3 +2116,4 @@ function PlanCard({ onExecute }: { onExecute: () => void }) {
     </div>
   );
 }
+
