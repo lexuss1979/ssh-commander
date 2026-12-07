@@ -4,18 +4,18 @@
 
 Готовый образ запускается на вашем компьютере с Docker и Compose v2; Git и Node/npm не нужны. Платформы — `linux/amd64` и `linux/arm64`: это архитектура компьютера с Docker, а не удалённого VPS. 32-битный ARM не поддерживается.
 
-Текущая версия образа — **0.1.1**. [Release notes](https://github.com/lexuss1979/ssh-commander/releases/tag/v0.1.1) · [GHCR](https://github.com/lexuss1979/ssh-commander/pkgs/container/ssh-commander). В `v0.1.0` готового образа и release Compose ещё не было.
+Текущая версия образа — **1.0.0**. [Release notes](https://github.com/lexuss1979/ssh-commander/releases/tag/v1.0.0) · [GHCR](https://github.com/lexuss1979/ssh-commander/pkgs/container/ssh-commander). В `v0.1.0` готового образа и release Compose ещё не было.
 
 ## Установка из образа
 
-Создайте новую пустую папку. Команды скачивают Compose из конкретного тега `v0.1.1`, версия образа закреплена в файле. Не запускайте новый экземпляр на портах существующей установки.
+Создайте новую пустую папку. Команды скачивают Compose из конкретного тега `v1.0.0`, версия образа закреплена в файле. Не запускайте новый экземпляр на портах существующей установки.
 
 Linux/macOS:
 
 ```bash
 mkdir ssh-commander
 cd ssh-commander
-curl --fail --location 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml' --output compose.yaml
+curl --fail --location 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml' --output compose.yaml
 docker compose up -d
 ```
 
@@ -24,7 +24,7 @@ Windows PowerShell:
 ```powershell
 New-Item -ItemType Directory ssh-commander
 Set-Location ssh-commander
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml' -OutFile compose.yaml
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml' -OutFile compose.yaml
 docker compose up -d
 ```
 

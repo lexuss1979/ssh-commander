@@ -24,6 +24,6 @@ ssh-commander supports an **OpenCode Go** subscription key directly; you do not 
 
 The model list and endpoints can change; check your chosen model against the [OpenCode Go documentation](https://opencode.ai/docs/go/#endpoints). Supporting a new Responses model name may require a ssh-commander update.
 
-Go support was added after the prebuilt **0.1.1** image. Until the next release, use a [source build](installation.en.md#source-build).
+Go support is included in the prebuilt **1.0.0** image; a source build is not required.
 
 The Go preset does not enable web search automatically. Subscription limits and upstream model provider limits still apply: `rate_limit_exceeded` means a request or token limit was exceeded, and `ModelProtocolUnsupported` means the chosen model does not support the request protocol.

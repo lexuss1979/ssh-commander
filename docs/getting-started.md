@@ -13,7 +13,7 @@ Linux/macOS:
 ```bash
 mkdir ssh-commander
 cd ssh-commander
-curl --fail --location https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml --output compose.yaml
+curl --fail --location https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml --output compose.yaml
 docker compose up -d
 ```
 
@@ -22,7 +22,7 @@ Windows PowerShell:
 ```powershell
 New-Item -ItemType Directory ssh-commander
 Set-Location ssh-commander
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml' -OutFile compose.yaml
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml' -OutFile compose.yaml
 docker compose up -d
 ```
 

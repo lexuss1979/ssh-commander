@@ -53,14 +53,14 @@ This is an interactive assistant, not an autonomous 24/7 on-call service. It can
 
 ## Quick start
 
-Run ssh-commander **on your own computer** with Docker Compose v2. The prebuilt **0.1.1** image supports amd64/arm64; Git and Node/npm are not required. Connect it to a Linux VPS you already have; the app does not rent servers for you.
+Run ssh-commander **on your own computer** with Docker Compose v2. The prebuilt **1.0.0** image supports amd64/arm64; Git and Node/npm are not required. Connect it to a Linux VPS you already have; the app does not rent servers for you.
 
 Linux/macOS:
 
 ```bash
 mkdir ssh-commander
 cd ssh-commander
-curl --fail --location https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml --output compose.yaml
+curl --fail --location https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml --output compose.yaml
 docker compose up -d
 ```
 
@@ -69,7 +69,7 @@ Windows PowerShell:
 ```powershell
 New-Item -ItemType Directory ssh-commander
 Set-Location ssh-commander
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v0.1.1/docker-compose.release.yml' -OutFile compose.yaml
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/lexuss1979/ssh-commander/v1.0.0/docker-compose.release.yml' -OutFile compose.yaml
 docker compose up -d
 ```
 
