@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatRelativeDate, formatUsd } from '../api';
 import type { AgentApprovalMode } from '../api';
 import type {
@@ -233,14 +233,12 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
   // DOM cards of calls in the feed — clicking the confirmation bar scrolls to the card.
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const listRef = useRef<HTMLDivElement>(null);
-  // Scroll state: 'follow' keeps the feed at the bottom (the tool phase of a
-  // run — new call cards stay in view); 'off' freezes it (the model is
-  // writing the text reply — the view was pinned to its top edge).
-  // anchorPendingRef requests that one-shot pin on the next commit;
-  // pinnedRowRef holds the reply row that got extra height for the pin.
-  const scrollModeRef = useRef<'follow' | 'off'>('follow');
-  const anchorPendingRef = useRef(false);
-  const pinnedRowRef = useRef<HTMLElement | null>(null);
+  // Scroll state: the feed follows the bottom only while the reader is at the
+  // bottom. Scrolling up during a run stops the follow for good — a new token
+  // or a tool event must not drag the view back, which is what made the panel
+  // twitch on every step. followFrameRef batches the scroll to one per frame.
+  const atBottomRef = useRef(true);
+  const followFrameRef = useRef(0);
   const historyRef = useRef<HTMLDivElement>(null);
   const addRef = useRef<HTMLDivElement>(null);
   // The access-level dropdown by the input field.
@@ -284,21 +282,14 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
       if (last?.role === 'assistant' && last.streaming) {
         return [...prev.slice(0, -1), { ...last, content: last.content + token }];
       }
-      // The model started writing the text reply — pin the view to the top
-      // edge of the new bubble (see the scroll effect).
-      anchorPendingRef.current = true;
       return [...prev, { id: nextId++, role: 'assistant', content: token, streaming: true }];
     });
   }, []);
 
-  // The single place where a user message enters the feed: it also re-arms
-  // following the bottom for the tool phase of the new turn and releases the
-  // extra height reserved for the previous reply.
+  // The single place where a user message enters the feed: a new turn brings
+  // the reader back to the bottom even if they had scrolled away.
   const pushUserMessage = useCallback((content: string) => {
-    scrollModeRef.current = 'follow';
-    anchorPendingRef.current = false;
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
+    atBottomRef.current = true;
     setMessages((prev) => [...prev, { id: nextId++, role: 'user', content }]);
   }, []);
 
@@ -308,17 +299,14 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
       if (last?.role === 'assistant' && last.streaming) {
         return [...prev.slice(0, -1), { ...last, content, streaming: false, toolCalls: [...(last.toolCalls ?? []), ...(toolCalls ?? [])] }];
       }
-      // A text reply without streaming (e.g. a drafted plan) — pin to its top.
-      anchorPendingRef.current = true;
       return [...prev, { id: nextId++, role: 'assistant', content, toolCalls }];
     });
   }, []);
 
   // Tool card: 'running' — a read-only call is executing (tool_start),
-  // 'pending' — a mutating one awaits approval (tool_pending). A call also
-  // (re)arms following the bottom: the tool phase keeps the new cards in
-  // view; a call landing mid-answer releases the reply's pinned height,
-  // otherwise the follow would scroll into the reserved whitespace.
+  // 'pending' — a mutating one awaits approval (tool_pending). The feed does
+  // not move on its own here: the view follows only if the reader is at the
+  // bottom (see the scroll effect).
   const addToolCard = useCallback((
     callId: string,
     name: string,
@@ -327,9 +315,6 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     server?: string,
     autoApproved?: boolean,
   ) => {
-    scrollModeRef.current = 'follow';
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       const toolCall: ToolCallView = { callId, name, args, status, server, autoApproved };
@@ -552,12 +537,8 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     setModeMenuOpen(false);
     setAccessConfirmOpen(false);
     setModeSetPending(false);
-    // A dialogue switch re-arms following: the history loaded below lands at
-    // the bottom, and a run in progress keeps its tool cards in view.
-    scrollModeRef.current = 'follow';
-    anchorPendingRef.current = false;
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
+    // A dialogue switch lands the history at the bottom.
+    atBottomRef.current = true;
 
     let historyReady = false;
     const earlyWsEvents: MessageEvent[] = [];
@@ -799,40 +780,33 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     refreshDialogues,
   ]);
 
-  // Scroll model: while the agent is in the tool phase, the feed follows the
-  // bottom (new call cards stay in view); as soon as the model starts writing
-  // the text reply, the view is pinned once to the top edge of that message —
-  // the reply is read from the beginning, scrolling down manually. A freshly
-  // loaded dialogue history lands at the bottom (follow is the default mode).
+  // Scroll model: the feed sticks to the bottom while the reader is there and
+  // stops the moment they scroll up — a token, a tool event or a new group
+  // must not yank the view back, which is what made the panel twitch on every
+  // step of a run. The scroll is batched to one per frame, so a token stream
+  // costs one layout instead of one per token.
   useEffect(() => {
     const list = listRef.current;
     if (!list || messages.length === 0) return;
-    if (anchorPendingRef.current) {
-      // The pin target is the bubble that was just created — the last
-      // assistant row of the feed.
-      const rows = list.querySelectorAll<HTMLElement>('.chat-row.assistant');
-      const row = rows[rows.length - 1];
-      if (!row) return; // not committed yet — retried on the next change
-      anchorPendingRef.current = false;
-      scrollModeRef.current = 'off';
-      // Reserve a viewport of height for the reply: a just-born one-line
-      // bubble cannot be pinned to the top — the scroll clamps to the
-      // content bottom and the reply would stick to the bottom edge while
-      // streaming. The extra height is released on the next sent message or
-      // dialogue switch.
-      pinnedRowRef.current?.style.removeProperty('min-height');
-      row.style.minHeight = `${list.clientHeight}px`;
-      pinnedRowRef.current = row;
-      list.scrollTo({
-        top: row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop,
-        behavior: 'smooth',
-      });
-      return;
-    }
-    if (scrollModeRef.current === 'follow') {
-      list.scrollTo({ top: list.scrollHeight });
-    }
+    if (!atBottomRef.current) return;
+    if (followFrameRef.current) return;
+    followFrameRef.current = requestAnimationFrame(() => {
+      followFrameRef.current = 0;
+      const el = listRef.current;
+      if (el && atBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
   }, [messages]);
+
+  // The rAF outlives the effect on unmount.
+  useEffect(() => () => cancelAnimationFrame(followFrameRef.current), []);
+
+  // A scroll to the bottom (by hand or by us) re-arms the follow; anything
+  // higher up switches it off.
+  const handleFeedScroll = useCallback(() => {
+    const list = listRef.current;
+    if (!list) return;
+    atBottomRef.current = list.scrollHeight - list.scrollTop - list.clientHeight <= 24;
+  }, []);
 
   // History dropdown: closes on an outside click and on Escape.
   useEffect(() => {
@@ -1353,7 +1327,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
           <TipBanner id="agent-multi-server">{t('tips.agentMultiServer')}</TipBanner>
         )}
 
-        <div className="agent-messages" ref={listRef}>
+        <div className="agent-messages" ref={listRef} onScroll={handleFeedScroll}>
           {messages.length === 0 && (
             <div className="empty-state">
               <p>{t('agent.emptyHintTask')}</p>
@@ -1946,7 +1920,9 @@ function TraceGroup({ tools, expanded, onToggle, decidedCalls, live, registerSte
 
 // One call as one line: icon, label, the main argument, and a status only when
 // it is not a plain success. A click opens the arguments and the output.
-function TraceStep({ tool, decided, registerStep }: {
+// Memoized: a token of the streaming reply re-renders the page, but the rows of
+// a trace keep their identity and are skipped.
+const TraceStep = memo(function TraceStep({ tool, decided, registerStep }: {
   tool: ToolCallView;
   decided: boolean;
   registerStep: (callId: string, el: HTMLDivElement | null) => void;
@@ -2011,7 +1987,7 @@ function TraceStep({ tool, decided, registerStep }: {
       )}
     </div>
   );
-}
+});
 
 // The pinned confirmation bar for a mutating call — the single decision
 // point (the buttons on the feed cards were removed), always visible by the
