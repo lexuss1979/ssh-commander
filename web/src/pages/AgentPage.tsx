@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatRelativeDate, formatUsd } from '../api';
 import type { AgentApprovalMode } from '../api';
 import type {
@@ -14,6 +14,8 @@ import { Markdown } from '../components/Markdown';
 import { AgentAccessConfirm } from '../components/AgentAccessConfirm';
 import { Modal } from '../components/Modal';
 import { TipBanner } from '../components/TipBanner';
+import { groupTurnTraces, traceActivity, traceCounts } from '../agent-trace';
+import type { TurnTraces } from '../agent-trace';
 import { useT } from '../i18n';
 import type { I18nKey, I18nParams } from '../i18n';
 import { markTipSeen } from '../tips';
@@ -198,6 +200,10 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
   // The decision on a mutating call has been sent (the bar buttons stay
   // disabled until tool_result); a dialogue switch resets it.
   const [decidedCalls, setDecidedCalls] = useState<Set<string>>(() => new Set());
+  // The expanded tool traces, keyed by the assistant message id: every turn is
+  // collapsed to one summary line by default (a 40-call run costs one line),
+  // the header click expands its rows. A dialogue switch resets it.
+  const [openTraces, setOpenTraces] = useState<Set<number>>(() => new Set());
   // The dialogue's access level (docs/agent-access-levels-plan.md, v2). The
   // source of truth is the WS `approval_mode` event — the selector does not
   // move on a click; null — the attach event has not arrived yet.
@@ -227,14 +233,12 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
   // DOM cards of calls in the feed — clicking the confirmation bar scrolls to the card.
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const listRef = useRef<HTMLDivElement>(null);
-  // Scroll state: 'follow' keeps the feed at the bottom (the tool phase of a
-  // run — new call cards stay in view); 'off' freezes it (the model is
-  // writing the text reply — the view was pinned to its top edge).
-  // anchorPendingRef requests that one-shot pin on the next commit;
-  // pinnedRowRef holds the reply row that got extra height for the pin.
-  const scrollModeRef = useRef<'follow' | 'off'>('follow');
-  const anchorPendingRef = useRef(false);
-  const pinnedRowRef = useRef<HTMLElement | null>(null);
+  // Scroll state: the feed follows the bottom only while the reader is at the
+  // bottom. Scrolling up during a run stops the follow for good — a new token
+  // or a tool event must not drag the view back, which is what made the panel
+  // twitch on every step. followFrameRef batches the scroll to one per frame.
+  const atBottomRef = useRef(true);
+  const followFrameRef = useRef(0);
   const historyRef = useRef<HTMLDivElement>(null);
   const addRef = useRef<HTMLDivElement>(null);
   // The access-level dropdown by the input field.
@@ -278,21 +282,14 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
       if (last?.role === 'assistant' && last.streaming) {
         return [...prev.slice(0, -1), { ...last, content: last.content + token }];
       }
-      // The model started writing the text reply — pin the view to the top
-      // edge of the new bubble (see the scroll effect).
-      anchorPendingRef.current = true;
       return [...prev, { id: nextId++, role: 'assistant', content: token, streaming: true }];
     });
   }, []);
 
-  // The single place where a user message enters the feed: it also re-arms
-  // following the bottom for the tool phase of the new turn and releases the
-  // extra height reserved for the previous reply.
+  // The single place where a user message enters the feed: a new turn brings
+  // the reader back to the bottom even if they had scrolled away.
   const pushUserMessage = useCallback((content: string) => {
-    scrollModeRef.current = 'follow';
-    anchorPendingRef.current = false;
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
+    atBottomRef.current = true;
     setMessages((prev) => [...prev, { id: nextId++, role: 'user', content }]);
   }, []);
 
@@ -302,17 +299,14 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
       if (last?.role === 'assistant' && last.streaming) {
         return [...prev.slice(0, -1), { ...last, content, streaming: false, toolCalls: [...(last.toolCalls ?? []), ...(toolCalls ?? [])] }];
       }
-      // A text reply without streaming (e.g. a drafted plan) — pin to its top.
-      anchorPendingRef.current = true;
       return [...prev, { id: nextId++, role: 'assistant', content, toolCalls }];
     });
   }, []);
 
   // Tool card: 'running' — a read-only call is executing (tool_start),
-  // 'pending' — a mutating one awaits approval (tool_pending). A call also
-  // (re)arms following the bottom: the tool phase keeps the new cards in
-  // view; a call landing mid-answer releases the reply's pinned height,
-  // otherwise the follow would scroll into the reserved whitespace.
+  // 'pending' — a mutating one awaits approval (tool_pending). The feed does
+  // not move on its own here: the view follows only if the reader is at the
+  // bottom (see the scroll effect).
   const addToolCard = useCallback((
     callId: string,
     name: string,
@@ -321,9 +315,6 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     server?: string,
     autoApproved?: boolean,
   ) => {
-    scrollModeRef.current = 'follow';
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       const toolCall: ToolCallView = { callId, name, args, status, server, autoApproved };
@@ -354,6 +345,28 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     else cardRefs.current.delete(callId);
   }, []);
 
+  // A group is a run of tool calls that no assistant text interrupts: the
+  // agent says something between steps, and everything it did before that
+  // reply stays above it. Merging a whole turn instead pushed the reply below
+  // the calls it introduced (see web/src/agent-trace.ts).
+  const turnTraces = useMemo<TurnTraces<ToolCallView>>(
+    () => groupTurnTraces<ToolCallView, ChatMessageView>(messages),
+    [messages],
+  );
+
+  // The group of the current turn is the live one: while the agent runs, its
+  // header shows the operation in progress. The scan stops at the last user
+  // message, so a finished turn never claims to be working.
+  const liveTraceId = useMemo(() => {
+    if (!running) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i];
+      if (message.role === 'user') break;
+      if (turnTraces.groups.has(message.id)) return message.id;
+    }
+    return null;
+  }, [messages, running, turnTraces]);
+
   // The decision on a mutating call: the single place is the pinned bar by
   // the input field. callId is remembered before tool_result so the buttons
   // do not flicker.
@@ -369,8 +382,31 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     [sendWs],
   );
 
-  const scrollToCard = useCallback((callId: string) => {
-    cardRefs.current.get(callId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const scrollToCard = useCallback(
+    (callId: string) => {
+      // The row of a collapsed trace is not visible — expand the group of its
+      // turn first (the element itself stays mounted, no remount is involved).
+      const ownerId = turnTraces.owners.get(callId);
+      if (ownerId !== undefined) {
+        setOpenTraces((prev) => (prev.has(ownerId) ? prev : new Set(prev).add(ownerId)));
+      }
+      // Two frames: the first paints the expanded group, the second scrolls.
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          cardRefs.current.get(callId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      });
+    },
+    [turnTraces],
+  );
+
+  const toggleTrace = useCallback((messageId: number) => {
+    setOpenTraces((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
   }, []);
 
   const refreshDialogues = useCallback(async () => {
@@ -482,6 +518,22 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     };
   }, [profile.id]);
 
+  // A finished reply is presented from its beginning: streaming follows the
+  // bottom, so a long answer would otherwise be read from its middle. Once the
+  // run ends, a reply taller than the pane is scrolled up to its first line —
+  // but only if the reader is still following; a manual scroll wins.
+  const revealAnswer = useCallback(() => {
+    const list = listRef.current;
+    if (!list || !atBottomRef.current) return;
+    const rows = list.querySelectorAll<HTMLElement>('.chat-row.assistant');
+    const row = rows[rows.length - 1];
+    // A reply that fits the pane is already fully visible.
+    if (!row || row.offsetHeight <= list.clientHeight) return;
+    atBottomRef.current = false;
+    const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+    list.scrollTo({ top, behavior: 'smooth' });
+  }, []);
+
   // WS connection and history load for the selected dialogue.
   useEffect(() => {
     if (!activeDialogueId) return;
@@ -492,6 +544,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     setStepLimitReached(false);
     setMessageQueue([]);
     setDecidedCalls(new Set());
+    setOpenTraces(new Set());
     setLiveUsage(null);
     setSuggestion('');
     // The mode belongs to the dialogue: reset until the attach event of the
@@ -500,12 +553,8 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     setModeMenuOpen(false);
     setAccessConfirmOpen(false);
     setModeSetPending(false);
-    // A dialogue switch re-arms following: the history loaded below lands at
-    // the bottom, and a run in progress keeps its tool cards in view.
-    scrollModeRef.current = 'follow';
-    anchorPendingRef.current = false;
-    pinnedRowRef.current?.style.removeProperty('min-height');
-    pinnedRowRef.current = null;
+    // A dialogue switch lands the history at the bottom.
+    atBottomRef.current = true;
 
     let historyReady = false;
     const earlyWsEvents: MessageEvent[] = [];
@@ -679,6 +728,9 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
           if (msg.note && !stepLimit) {
             setMessages((prev) => [...prev, { id: nextId++, role: 'assistant', content: `⚠️ ${String(msg.note)}` }]);
           }
+          // Two frames: the final message commits first, then the reveal
+          // measures the finished reply.
+          requestAnimationFrame(() => requestAnimationFrame(revealAnswer));
           void refreshDialogues();
           break;
         }
@@ -743,44 +795,38 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     finalizeAssistant,
     addToolCard,
     updateTool,
+    revealAnswer,
     showError,
     refreshDialogues,
   ]);
 
-  // Scroll model: while the agent is in the tool phase, the feed follows the
-  // bottom (new call cards stay in view); as soon as the model starts writing
-  // the text reply, the view is pinned once to the top edge of that message —
-  // the reply is read from the beginning, scrolling down manually. A freshly
-  // loaded dialogue history lands at the bottom (follow is the default mode).
+  // Scroll model: the feed sticks to the bottom while the reader is there and
+  // stops the moment they scroll up — a token, a tool event or a new group
+  // must not yank the view back, which is what made the panel twitch on every
+  // step of a run. The scroll is batched to one per frame, so a token stream
+  // costs one layout instead of one per token.
   useEffect(() => {
     const list = listRef.current;
     if (!list || messages.length === 0) return;
-    if (anchorPendingRef.current) {
-      // The pin target is the bubble that was just created — the last
-      // assistant row of the feed.
-      const rows = list.querySelectorAll<HTMLElement>('.chat-row.assistant');
-      const row = rows[rows.length - 1];
-      if (!row) return; // not committed yet — retried on the next change
-      anchorPendingRef.current = false;
-      scrollModeRef.current = 'off';
-      // Reserve a viewport of height for the reply: a just-born one-line
-      // bubble cannot be pinned to the top — the scroll clamps to the
-      // content bottom and the reply would stick to the bottom edge while
-      // streaming. The extra height is released on the next sent message or
-      // dialogue switch.
-      pinnedRowRef.current?.style.removeProperty('min-height');
-      row.style.minHeight = `${list.clientHeight}px`;
-      pinnedRowRef.current = row;
-      list.scrollTo({
-        top: row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop,
-        behavior: 'smooth',
-      });
-      return;
-    }
-    if (scrollModeRef.current === 'follow') {
-      list.scrollTo({ top: list.scrollHeight });
-    }
-  }, [messages]);
+    if (!atBottomRef.current) return;
+    if (followFrameRef.current) return;
+    followFrameRef.current = requestAnimationFrame(() => {
+      followFrameRef.current = 0;
+      const el = listRef.current;
+      if (el && atBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+  }, [messages, running]);
+
+  // The rAF outlives the effect on unmount.
+  useEffect(() => () => cancelAnimationFrame(followFrameRef.current), []);
+
+  // A scroll to the bottom (by hand or by us) re-arms the follow; anything
+  // higher up switches it off.
+  const handleFeedScroll = useCallback(() => {
+    const list = listRef.current;
+    if (!list) return;
+    atBottomRef.current = list.scrollHeight - list.scrollTop - list.clientHeight <= 24;
+  }, []);
 
   // History dropdown: closes on an outside click and on Escape.
   useEffect(() => {
@@ -1301,7 +1347,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
           <TipBanner id="agent-multi-server">{t('tips.agentMultiServer')}</TipBanner>
         )}
 
-        <div className="agent-messages" ref={listRef}>
+        <div className="agent-messages" ref={listRef} onScroll={handleFeedScroll}>
           {messages.length === 0 && (
             <div className="empty-state">
               <p>{t('agent.emptyHintTask')}</p>
@@ -1309,43 +1355,50 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
               <p className="muted">{t('agent.emptyHintFeatures')}</p>
             </div>
           )}
-          {messages.map((m) => (
-            m.role === 'notice' ? (
-              <div key={m.id} className="agent-context-notice" role="status" aria-label={t('agent.serviceNotice')}>
-                {m.content}
-              </div>
-            ) : <div key={m.id} className={`chat-row ${m.role}`}>
-              {m.content && (
-                <div className="bubble">
-                  <Markdown
-                    content={m.content}
-                    onInsertSql={sqlInsertEnabled && onSqlInsert ? handleSqlInsert : undefined}
-                  />
-                  {m.role === 'assistant' && !m.streaming && (
-                    <button
-                      className={`copy-bubble-btn ${copiedId === m.id ? 'copied' : ''}`}
-                      onClick={() => handleCopyMessage(m)}
-                      title={t('agent.copyTitle')}
-                    >
-                      {copiedId === m.id ? <CheckIcon /> : <CopyIcon />}
-                    </button>
-                  )}
+          {messages.map((m) => {
+            if (m.role === 'notice') {
+              return (
+                <div key={m.id} className="agent-context-notice" role="status" aria-label={t('agent.serviceNotice')}>
+                  {m.content}
                 </div>
-              )}
-              {m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0 && (
-                <div className="tool-calls">
-                  {m.toolCalls.map((tc) => (
-                    <ToolCard
-                      key={tc.callId}
-                      tool={tc}
-                      decided={decidedCalls.has(tc.callId)}
-                      registerCard={registerCard}
+              );
+            }
+            // A step whose calls were merged into the trace of the turn may have
+            // no text of its own — an empty row would only add a gap.
+            const trace = m.role === 'assistant' ? turnTraces.groups.get(m.id) : undefined;
+            if (!m.content && !trace) return null;
+            return (
+              <div key={m.id} className={`chat-row ${m.role}`}>
+                {m.content && (
+                  <div className="bubble">
+                    <Markdown
+                      content={m.content}
+                      onInsertSql={sqlInsertEnabled && onSqlInsert ? handleSqlInsert : undefined}
                     />
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
+                    {m.role === 'assistant' && !m.streaming && (
+                      <button
+                        className={`copy-bubble-btn ${copiedId === m.id ? 'copied' : ''}`}
+                        onClick={() => handleCopyMessage(m)}
+                        title={t('agent.copyTitle')}
+                      >
+                        {copiedId === m.id ? <CheckIcon /> : <CopyIcon />}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {trace && (
+                  <TraceGroup
+                    tools={trace}
+                    expanded={openTraces.has(m.id)}
+                    onToggle={() => toggleTrace(m.id)}
+                    decidedCalls={decidedCalls}
+                    live={liveTraceId === m.id}
+                    registerStep={registerCard}
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {messageQueue.length > 0 && (
@@ -1675,6 +1728,26 @@ const TOOL_LABEL_KEYS: Record<string, I18nKey> = {
   list_servers: 'agent.tool.listServers',
 };
 
+// The short "what is happening now" verb of the trace header: the live line
+// needs movement, not a tool name — "reading a file", not "Read file".
+const TOOL_ACTIVITY_KEYS: Record<string, I18nKey> = {
+  exec: 'agent.actExec',
+  exec_readonly: 'agent.actExec',
+  read_file: 'agent.actReadFile',
+  write_file: 'agent.actWriteFile',
+  list_dir: 'agent.actListDir',
+  read_memory: 'agent.actReadMemory',
+  write_memory: 'agent.actWriteMemory',
+  docker_ps: 'agent.actDocker',
+  docker_logs: 'agent.actDockerLogs',
+  docker_inspect: 'agent.actDocker',
+  docker_action: 'agent.actDocker',
+  web_search: 'agent.actSearch',
+  security_audit: 'agent.actAudit',
+  list_servers: 'agent.actServers',
+  connect_server: 'agent.actServers',
+};
+
 // Human-readable label of a call; connect_server — a question card about the
 // target server (it arrives in the server field of the event, which is not
 // attached yet; fallback — args.server).
@@ -1736,74 +1809,197 @@ function fullArgText(tool: ToolCallView, t: TFn, locale: string): string {
   return main || JSON.stringify(args, null, 2);
 }
 
-function ToolCard({ tool, decided, registerCard }: {
-  tool: ToolCallView;
-  decided: boolean;
-  registerCard: (callId: string, el: HTMLDivElement | null) => void;
+// A compact glyph per tool family — the eye finds the kind of call before it
+// reads the label. One SVG per family keeps the row narrow.
+function TraceIcon({ name }: { name: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      {name === 'read_memory' || name === 'write_memory' ? (
+        <>
+          <path d="M9 18h6" />
+          <path d="M10 21h4" />
+          <path d="M12 3a6 6 0 0 0-3.6 10.8c.4.3.6.8.6 1.2h6c0-.4.2-.9.6-1.2A6 6 0 0 0 12 3z" />
+        </>
+      ) : name === 'read_file' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6" />
+        </>
+      ) : name === 'write_file' ? (
+        <>
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+        </>
+      ) : name === 'list_dir' ? (
+        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+      ) : name.startsWith('docker_') ? (
+        <>
+          <path d="M21 8l-9-5-9 5 9 5 9-5z" />
+          <path d="M3 8v8l9 5 9-5V8" />
+        </>
+      ) : name === 'web_search' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18" />
+          <path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
+        </>
+      ) : name === 'security_audit' ? (
+        <path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z" />
+      ) : name === 'list_servers' || name === 'connect_server' ? (
+        <>
+          <rect x="3" y="4" width="18" height="7" rx="1.5" />
+          <rect x="3" y="13" width="18" height="7" rx="1.5" />
+          <path d="M7 7.5h.01M7 16.5h.01" />
+        </>
+      ) : (
+        <>
+          <path d="M4 17l6-6-6-6" />
+          <path d="M12 19h8" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+// The tool calls of one assistant turn: a single summary line, expanded into
+// compact rows on demand. The pinned PendingBar stays the only decision
+// point — a pending call is an ordinary row whose state is carried by the
+// colour of its status, not by a separate card.
+function TraceGroup({ tools, expanded, onToggle, decidedCalls, live, registerStep }: {
+  tools: ToolCallView[];
+  expanded: boolean;
+  onToggle: () => void;
+  /** Calls whose decision was already sent — the row shows "running" until the result. */
+  decidedCalls: Set<string>;
+  /** The agent is working on this group right now — show what exactly. */
+  live: boolean;
+  registerStep: (callId: string, el: HTMLDivElement | null) => void;
 }) {
   const { t } = useT();
-  const [expanded, setExpanded] = useState(false);
+  const counts = traceCounts(tools, decidedCalls);
+  const liveActivity = traceActivity(tools, live, decidedCalls);
+
+  return (
+    <div className={`trace${expanded ? ' open' : ' collapsed'}`}>
+      <button
+        type="button"
+        className="trace-head"
+        aria-expanded={expanded}
+        title={expanded ? t('agent.traceHideTitle') : t('agent.traceShowTitle')}
+        onClick={onToggle}
+      >
+        <span className="trace-chev"><ChevronDownIcon /></span>
+        <span className="trace-count">{t('agent.traceActions', counts.total)}</span>
+        <span className="trace-meta">
+          {t('agent.traceDone', counts.done)}
+          {counts.failed > 0 && (
+            <>
+              {' · '}
+              <span className="trace-err">{t('agent.traceErrors', counts.failed)}</span>
+            </>
+          )}
+          {counts.rejected > 0 && ` · ${t('agent.traceRejected', counts.rejected)}`}
+          {counts.waiting > 0 && (
+            <span className="trace-wait">{` · ${t('agent.traceWaiting')}`}</span>
+          )}
+        </span>
+        {liveActivity && (
+          <span className="trace-activity">
+            <span className="trace-pulse" />
+            <span className="trace-activity-label">
+              {liveActivity.kind === 'tool'
+                ? t(TOOL_ACTIVITY_KEYS[liveActivity.name] ?? 'agent.actBusy')
+                : t('agent.actBusy')}
+            </span>
+            <span className="trace-dots" aria-hidden><i /><i /><i /></span>
+          </span>
+        )}
+        <span className="trace-hint">{expanded ? t('agent.traceHide') : t('agent.traceShow')}</span>
+      </button>
+      <div className="trace-steps">
+        {tools.map((tool) => (
+          <TraceStep
+            key={tool.callId}
+            tool={tool}
+            decided={decidedCalls.has(tool.callId)}
+            registerStep={registerStep}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// One call as one line: icon, label, the main argument, and a status only when
+// it is not a plain success. A click opens the arguments and the output.
+// Memoized: a token of the streaming reply re-renders the page, but the rows of
+// a trace keep their identity and are skipped.
+const TraceStep = memo(function TraceStep({ tool, decided, registerStep }: {
+  tool: ToolCallView;
+  decided: boolean;
+  registerStep: (callId: string, el: HTMLDivElement | null) => void;
+}) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
   const name = toolLabel(tool, t);
-  // While the tool is running or awaiting approval, its main argument (a
-  // search query, command, path) is shown instead of the output.
-  const argPreview = mainArgPreview(tool.args);
-  const preview = (
-    tool.status === 'running' || tool.status === 'pending' ? argPreview : (tool.output ?? '')
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
-  const short = preview.length > 80 ? `${preview.slice(0, 80)}…` : preview;
+  // The row answers "what did it run": the main argument, not the output.
+  const preview = mainArgPreview(tool.args).replace(/\s+/g, ' ').trim();
+  // The decision is sent but the result has not arrived yet: the call is
+  // already running, not waiting for an answer.
+  const status = tool.status === 'pending'
+    ? (decided ? t('agent.statusRunning') : t('agent.traceWaiting'))
+    : tool.status === 'running'
+      ? t('agent.statusRunning')
+      : tool.status === 'rejected'
+        ? t('agent.toolRejected')
+        : tool.status === 'error'
+          ? t('agent.toolError')
+          : '';
 
   return (
     <div
-      className={`tool-card ${tool.status}${tool.name === 'web_search' ? ' web' : ''}`}
-      ref={(el) => registerCard(tool.callId, el)}
+      className={`trace-step ${tool.status}${open ? ' open' : ''}`}
+      ref={(el) => registerStep(tool.callId, el)}
     >
-      <div className="tool-card-row">
-        <span className={`tool-dot ${tool.status}`} />
-        <span className="tool-name" title={name}>{name}</span>
+      <button
+        type="button"
+        className="trace-row"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="trace-ico"><TraceIcon name={tool.name} /></span>
+        <span className="trace-label" title={name}>{name}</span>
+        <span className="trace-arg" title={preview}>{preview}</span>
         {tool.autoApproved && <span className="tool-auto">{t('agent.autoApproved')}</span>}
         {tool.server && tool.name !== 'connect_server' && (
           <span className="tool-server" title={t('agent.serverBadgeTitle', { name: tool.server })}>
             {tool.server}
           </span>
         )}
-        {tool.status === 'pending' ? (
-          <>
-            <span className="tool-status">
-              {decided ? t('agent.statusRunning') : t('agent.toolWaiting')}
-            </span>
-            <span className="tool-preview" title={preview}>{short || '—'}</span>
-          </>
-        ) : (
-          <>
-            <span className={`tool-status ${tool.status}`}>
-              {tool.status === 'running'
-                ? t('agent.statusRunning')
-                : tool.status === 'ok'
-                  ? t('agent.toolOk')
-                  : tool.status === 'rejected'
-                    ? t('agent.toolRejected')
-                    : t('agent.toolError')}
-            </span>
-            <span className="tool-preview" title={preview}>{short || '—'}</span>
-          </>
-        )}
-        <button className="btn btn-ghost btn-mini tool-toggle" onClick={() => setExpanded((x) => !x)}>
-          {expanded ? t('agent.hide') : t('agent.details')}
-        </button>
-      </div>
-      {expanded && (
-        <div className="tool-details">
+        {status && <span className={`trace-status ${tool.status}`}>{status}</span>}
+        <span className="trace-caret"><ChevronDownIcon /></span>
+      </button>
+      {open && (
+        <div className="trace-details">
           {Object.keys(tool.args).length > 0 && (
             <>
-              <div className="tool-details-label">{t('agent.argsLabel')}</div>
+              <div className="trace-det-label">{t('agent.argsLabel')}</div>
               <pre className="args-view">{JSON.stringify(tool.args, null, 2)}</pre>
             </>
           )}
           {tool.output !== undefined && (
             <>
-              <div className="tool-details-label">{t('agent.outputLabel')}{tool.truncated ? t('agent.outputTruncated') : ''}</div>
+              <div className="trace-det-label">
+                {t('agent.outputLabel')}{tool.truncated ? t('agent.outputTruncated') : ''}
+              </div>
               <pre className="output-view">{tool.output}</pre>
             </>
           )}
@@ -1811,7 +2007,7 @@ function ToolCard({ tool, decided, registerCard }: {
       )}
     </div>
   );
-}
+});
 
 // The pinned confirmation bar for a mutating call — the single decision
 // point (the buttons on the feed cards were removed), always visible by the
@@ -1920,3 +2116,4 @@ function PlanCard({ onExecute }: { onExecute: () => void }) {
     </div>
   );
 }
+

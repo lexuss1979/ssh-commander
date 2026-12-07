@@ -3270,63 +3270,294 @@ body.resizing-agent {
   border-radius: 6px;
 }
 
-.tool-calls {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+/* === Agent: the tool trace of one turn (collapsed by default) ===
+   A turn is one summary line; its rows appear on click. The pending call is a
+   normal row whose state is a colour — the decision buttons live in the pinned
+   bar by the input, the single decision point. */
+.trace {
   width: 100%;
-  max-width: 78%;
 }
 
-.tool-card {
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--warn);
-  border-radius: 6px;
-  padding: 5px 10px;
+.trace-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  text-align: left;
+  cursor: pointer;
+}
+
+.trace-head:hover {
+  background: var(--bg-hover);
+}
+
+.trace-chev {
+  display: flex;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+
+.trace-chev svg {
+  width: 14px;
+  height: 14px;
+}
+
+.trace.collapsed .trace-chev {
+  transform: rotate(-90deg);
+}
+
+.trace-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.trace-meta {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-meta::before {
+  content: "·";
+  margin-right: 7px;
+}
+
+.trace-err {
+  color: var(--danger);
+}
+
+/* "waiting for approval" — a colour, not a badge */
+.trace-wait {
+  color: var(--warn);
+}
+
+/* Expanded: the pending call is visible in its own row, so the header does
+   not repeat it. */
+.trace:not(.collapsed) .trace-wait {
+  display: none;
+}
+
+.trace-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.trace-head:hover .trace-hint {
+  opacity: 0.9;
+}
+
+/* The live operation: a pulsing dot and an animated ellipsis in the header —
+   motion instead of a spinner, one line, no layout jump. The dot is aligned to
+   the optical centre of the text (baseline + half x-height), the trailing dots
+   sit on the baseline like a typographic ellipsis. */
+.trace-activity {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-pulse {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: middle;
+  animation: tool-dot-pulse 1.1s ease-in-out infinite;
+}
+
+.trace-dots {
+  margin-left: 5px;
+}
+
+.trace-dots i {
+  display: inline-block;
+  width: 2px;
+  height: 2px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: baseline;
+  opacity: 0.3;
+  animation: trace-dot-blink 1.2s ease-in-out infinite;
+}
+
+.trace-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.trace-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes trace-dot-blink {
+  0%,
+  60%,
+  100% {
+    opacity: 0.25;
+  }
+  30% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-pulse,
+  .trace-dots i {
+    animation: none;
+  }
+}
+
+.trace-steps {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
+  margin-left: 7px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border-soft);
 }
 
-.tool-card.ok {
-  border-left-color: var(--ok);
+.trace.collapsed .trace-steps {
+  display: none;
 }
 
-.tool-card.error {
-  border-left-color: var(--danger);
+.trace-step {
+  border-radius: 7px;
 }
 
-.tool-card.rejected {
-  border-left-color: var(--muted);
-  opacity: 0.7;
-}
-
-/* A read-only call is executing right now (tool_start → tool_result). */
-.tool-card.running {
-  border-left-color: var(--warn);
-}
-
-/* A network call (web_search) — outbound access is highlighted with the accent,
-   so it visually differs from reading the managed server. */
-.tool-card.web,
-.tool-card.web.running,
-.tool-card.web.ok,
-.tool-card.web.error {
-  border-left-color: var(--accent);
-}
-
-.tool-card.web .tool-dot,
-.tool-card.web .tool-dot.ok,
-.tool-card.web .tool-dot.error {
-  background: var(--accent);
-}
-
-.tool-card-row {
+.trace-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.trace-row:hover,
+.trace-step.open .trace-row {
+  background: var(--bg-hover);
+}
+
+.trace-ico {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.trace-ico svg {
+  width: 14px;
+  height: 14px;
+}
+
+.trace-step.error .trace-ico {
+  color: var(--danger);
+}
+
+.trace-step.pending .trace-ico {
+  color: var(--warn);
+}
+
+.trace-step.rejected .trace-ico {
+  opacity: 0.7;
+}
+
+.trace-label {
+  flex-shrink: 0;
+  max-width: 46%;
+  font-size: 12.5px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-arg {
+  flex: 1;
   min-width: 0;
+  font-family: Menlo, Consolas, "JetBrains Mono", "Fira Code", monospace;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-status {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.trace-status.error {
+  color: var(--danger);
+}
+
+.trace-status.pending,
+.trace-status.running {
+  color: var(--warn);
+}
+
+.trace-caret {
+  display: flex;
+  flex-shrink: 0;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.12s, transform 0.15s;
+}
+
+.trace-caret svg {
+  width: 12px;
+  height: 12px;
+}
+
+.trace-row:hover .trace-caret,
+.trace-step.open .trace-caret {
+  opacity: 0.8;
+}
+
+.trace-step.open .trace-caret {
+  transform: rotate(180deg);
+}
+
+.trace-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 8px 8px 30px;
+}
+
+.trace-det-label {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
 }
 
 .tool-dot {
@@ -3364,15 +3595,7 @@ body.resizing-agent {
   }
 }
 
-.tool-name {
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Server badge in a tool card (the `server` field of WS events) */
+/* Server badge in a tool row (the `server` field of WS events) */
 .tool-server {
   flex-shrink: 0;
   max-width: 120px;
@@ -3404,49 +3627,8 @@ body.resizing-agent {
   color: var(--muted);
 }
 
-.tool-status.ok {
-  color: var(--ok);
-}
-
-.tool-status.error {
-  color: var(--danger);
-}
-
-.tool-status.rejected {
-  color: var(--muted);
-}
-
 .tool-status.running {
   color: var(--warn);
-}
-
-.tool-preview {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tool-toggle {
-  flex-shrink: 0;
-}
-
-.tool-details {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  border-top: 1px solid var(--border-soft);
-  padding-top: 6px;
-}
-
-.tool-details-label {
-  font-size: 11px;
-  color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.4px;
 }
 
 .args-view {
