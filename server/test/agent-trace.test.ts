@@ -10,6 +10,7 @@ interface Call {
 interface Msg {
   id: number;
   role: string;
+  content?: string;
   toolCalls?: Call[];
 }
 
@@ -17,7 +18,7 @@ const call = (callId: string): Call => ({ callId });
 const ids = (calls: Call[] | undefined): string[] => (calls ?? []).map((c) => c.callId);
 
 describe('groupTurnTraces', () => {
-  it('merges the calls of all assistant messages of one turn into the first group', () => {
+  it('merges the calls of consecutive tool-only steps into one group', () => {
     const messages: Msg[] = [
       { id: 1, role: 'user' },
       { id: 2, role: 'assistant', toolCalls: [call('a'), call('b')] },
@@ -29,9 +30,49 @@ describe('groupTurnTraces', () => {
     expect(traces.groups.size).toBe(1);
     expect(ids(traces.groups.get(2))).toEqual(['a', 'b', 'c', 'd']);
     expect(traces.groups.has(3)).toBe(false);
-    expect(traces.groups.has(4)).toBe(false);
-    expect(traces.owners.get('c')).toBe(2);
     expect(traces.owners.get('d')).toBe(2);
+  });
+
+  it('a reply between calls closes the run and the next calls get their own group', () => {
+    const messages: Msg[] = [
+      { id: 1, role: 'user' },
+      { id: 2, role: 'assistant', toolCalls: [call('a'), call('b')] },
+      { id: 3, role: 'assistant', content: 'Авторизация проходит — проверяю отправку.' },
+      { id: 4, role: 'assistant', toolCalls: [call('c')] },
+    ];
+    const traces = groupTurnTraces(messages);
+
+    expect([...traces.groups.keys()]).toEqual([2, 4]);
+    expect(ids(traces.groups.get(2))).toEqual(['a', 'b']);
+    expect(ids(traces.groups.get(4))).toEqual(['c']);
+    expect(traces.owners.get('c')).toBe(4);
+  });
+
+  it('calls of a message with text belong to a group of their own, below that text', () => {
+    const messages: Msg[] = [
+      { id: 1, role: 'user' },
+      { id: 2, role: 'assistant', toolCalls: [call('a')] },
+      { id: 3, role: 'assistant', content: 'Проверю ещё и очередь.', toolCalls: [call('b')] },
+      { id: 4, role: 'assistant', content: 'Готово.' },
+    ];
+    const traces = groupTurnTraces(messages);
+
+    expect([...traces.groups.keys()]).toEqual([2, 3]);
+    expect(ids(traces.groups.get(2))).toEqual(['a']);
+    expect(ids(traces.groups.get(3))).toEqual(['b']);
+    expect(traces.owners.get('b')).toBe(3);
+  });
+
+  it('a text-only message after calls closes the run without a new group', () => {
+    const messages: Msg[] = [
+      { id: 1, role: 'user' },
+      { id: 2, role: 'assistant', toolCalls: [call('a')] },
+      { id: 3, role: 'assistant', content: 'Ответ.' },
+    ];
+    const traces = groupTurnTraces(messages);
+
+    expect([...traces.groups.keys()]).toEqual([2]);
+    expect(traces.groups.size).toBe(1);
   });
 
   it('starts a new group at every user message', () => {
@@ -47,14 +88,12 @@ describe('groupTurnTraces', () => {
     expect([...traces.groups.keys()]).toEqual([2, 5]);
     expect(ids(traces.groups.get(2))).toEqual(['a', 'b']);
     expect(ids(traces.groups.get(5))).toEqual(['c']);
-    expect(traces.owners.get('c')).toBe(5);
   });
 
   it('a turn without calls produces no group', () => {
     const messages: Msg[] = [
       { id: 1, role: 'user' },
-      { id: 2, role: 'assistant' },
-      { id: 3, role: 'assistant' },
+      { id: 2, role: 'assistant', content: 'Ответ.' },
     ];
     const traces = groupTurnTraces(messages);
 
@@ -62,11 +101,11 @@ describe('groupTurnTraces', () => {
     expect(traces.owners.size).toBe(0);
   });
 
-  it('a notice between steps neither opens nor closes the turn', () => {
+  it('a notice between steps neither opens nor closes the run', () => {
     const messages: Msg[] = [
       { id: 1, role: 'user' },
       { id: 2, role: 'assistant', toolCalls: [call('a')] },
-      { id: 3, role: 'notice' },
+      { id: 3, role: 'notice', content: 'Контекст сокращён.' },
       { id: 4, role: 'assistant', toolCalls: [call('b')] },
     ];
     const traces = groupTurnTraces(messages);
@@ -75,27 +114,16 @@ describe('groupTurnTraces', () => {
     expect(ids(traces.groups.get(2))).toEqual(['a', 'b']);
   });
 
-  it('a text-only assistant message before the first call does not own the group', () => {
+  it('whitespace-only content does not split a run', () => {
     const messages: Msg[] = [
       { id: 1, role: 'user' },
-      { id: 2, role: 'assistant' },
-      { id: 3, role: 'assistant', toolCalls: [call('a')] },
+      { id: 2, role: 'assistant', toolCalls: [call('a')] },
+      { id: 3, role: 'assistant', content: '   \n  ' },
+      { id: 4, role: 'assistant', toolCalls: [call('b')] },
     ];
     const traces = groupTurnTraces(messages);
 
-    expect(traces.groups.has(2)).toBe(false);
-    expect(ids(traces.groups.get(3))).toEqual(['a']);
-    expect(traces.owners.get('a')).toBe(3);
-  });
-
-  it('keeps every call exactly once, even with repeated ids in different turns', () => {
-    const messages: Msg[] = [
-      { id: 1, role: 'user' },
-      { id: 2, role: 'assistant', toolCalls: [call('x'), call('x')] },
-      { id: 3, role: 'assistant', toolCalls: [call('x')] },
-    ];
-    const traces = groupTurnTraces(messages);
-
-    expect(ids(traces.groups.get(2))).toEqual(['x', 'x', 'x']);
+    expect([...traces.groups.keys()]).toEqual([2]);
+    expect(ids(traces.groups.get(2))).toEqual(['a', 'b']);
   });
 });

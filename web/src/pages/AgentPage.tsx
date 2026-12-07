@@ -360,10 +360,10 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     else cardRefs.current.delete(callId);
   }, []);
 
-  // One user turn — one trace: the agent answers in several model steps, each
-  // with its own tool_calls, and a per-message trace produced a stack of
-  // "2 actions · 2 actions · 1 action" headers. The calls of a turn are merged
-  // into the group of its first message with calls (see web/src/agent-trace.ts).
+  // A group is a run of tool calls that no assistant text interrupts: the
+  // agent says something between steps, and everything it did before that
+  // reply stays above it. Merging a whole turn instead pushed the reply below
+  // the calls it introduced (see web/src/agent-trace.ts).
   const turnTraces = useMemo<TurnTraces<ToolCallView>>(
     () => groupTurnTraces<ToolCallView, ChatMessageView>(messages),
     [messages],
