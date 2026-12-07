@@ -198,6 +198,10 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
   // The decision on a mutating call has been sent (the bar buttons stay
   // disabled until tool_result); a dialogue switch resets it.
   const [decidedCalls, setDecidedCalls] = useState<Set<string>>(() => new Set());
+  // The expanded tool traces, keyed by the assistant message id: every turn is
+  // collapsed to one summary line by default (a 40-call run costs one line),
+  // the header click expands its rows. A dialogue switch resets it.
+  const [openTraces, setOpenTraces] = useState<Set<number>>(() => new Set());
   // The dialogue's access level (docs/agent-access-levels-plan.md, v2). The
   // source of truth is the WS `approval_mode` event — the selector does not
   // move on a click; null — the attach event has not arrived yet.
@@ -369,8 +373,31 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     [sendWs],
   );
 
-  const scrollToCard = useCallback((callId: string) => {
-    cardRefs.current.get(callId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const scrollToCard = useCallback(
+    (callId: string) => {
+      // The row of a collapsed trace is not visible — expand its turn first
+      // (the element itself stays mounted, so no remount is involved).
+      const owner = messages.find((m) => m.toolCalls?.some((tc) => tc.callId === callId));
+      if (owner) {
+        setOpenTraces((prev) => (prev.has(owner.id) ? prev : new Set(prev).add(owner.id)));
+      }
+      // Two frames: the first paints the expanded group, the second scrolls.
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          cardRefs.current.get(callId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      });
+    },
+    [messages],
+  );
+
+  const toggleTrace = useCallback((messageId: number) => {
+    setOpenTraces((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
   }, []);
 
   const refreshDialogues = useCallback(async () => {
@@ -492,6 +519,7 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
     setStepLimitReached(false);
     setMessageQueue([]);
     setDecidedCalls(new Set());
+    setOpenTraces(new Set());
     setLiveUsage(null);
     setSuggestion('');
     // The mode belongs to the dialogue: reset until the attach event of the
@@ -1333,16 +1361,13 @@ export function AgentPage({ profile, showError, agentRequest, onAgentRequestCons
                 </div>
               )}
               {m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0 && (
-                <div className="tool-calls">
-                  {m.toolCalls.map((tc) => (
-                    <ToolCard
-                      key={tc.callId}
-                      tool={tc}
-                      decided={decidedCalls.has(tc.callId)}
-                      registerCard={registerCard}
-                    />
-                  ))}
-                </div>
+                <TraceGroup
+                  tools={m.toolCalls}
+                  expanded={openTraces.has(m.id)}
+                  onToggle={() => toggleTrace(m.id)}
+                  decidedCalls={decidedCalls}
+                  registerStep={registerCard}
+                />
               )}
             </div>
           ))}
@@ -1736,74 +1761,190 @@ function fullArgText(tool: ToolCallView, t: TFn, locale: string): string {
   return main || JSON.stringify(args, null, 2);
 }
 
-function ToolCard({ tool, decided, registerCard }: {
-  tool: ToolCallView;
-  decided: boolean;
-  registerCard: (callId: string, el: HTMLDivElement | null) => void;
+// A compact glyph per tool family — the eye finds the kind of call before it
+// reads the label. One SVG per family keeps the row narrow.
+function TraceIcon({ name }: { name: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      {name === 'read_memory' || name === 'write_memory' ? (
+        <>
+          <path d="M9 18h6" />
+          <path d="M10 21h4" />
+          <path d="M12 3a6 6 0 0 0-3.6 10.8c.4.3.6.8.6 1.2h6c0-.4.2-.9.6-1.2A6 6 0 0 0 12 3z" />
+        </>
+      ) : name === 'read_file' ? (
+        <>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <path d="M14 2v6h6" />
+        </>
+      ) : name === 'write_file' ? (
+        <>
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+        </>
+      ) : name === 'list_dir' ? (
+        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+      ) : name.startsWith('docker_') ? (
+        <>
+          <path d="M21 8l-9-5-9 5 9 5 9-5z" />
+          <path d="M3 8v8l9 5 9-5V8" />
+        </>
+      ) : name === 'web_search' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18" />
+          <path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
+        </>
+      ) : name === 'security_audit' ? (
+        <path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z" />
+      ) : name === 'list_servers' || name === 'connect_server' ? (
+        <>
+          <rect x="3" y="4" width="18" height="7" rx="1.5" />
+          <rect x="3" y="13" width="18" height="7" rx="1.5" />
+          <path d="M7 7.5h.01M7 16.5h.01" />
+        </>
+      ) : (
+        <>
+          <path d="M4 17l6-6-6-6" />
+          <path d="M12 19h8" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+// The tool calls of one assistant turn: a single summary line, expanded into
+// compact rows on demand. The pinned PendingBar stays the only decision
+// point — a pending call is an ordinary row whose state is carried by the
+// colour of its status, not by a separate card.
+function TraceGroup({ tools, expanded, onToggle, decidedCalls, registerStep }: {
+  tools: ToolCallView[];
+  expanded: boolean;
+  onToggle: () => void;
+  /** Calls whose decision was already sent — the row shows "running" until the result. */
+  decidedCalls: Set<string>;
+  registerStep: (callId: string, el: HTMLDivElement | null) => void;
 }) {
   const { t } = useT();
-  const [expanded, setExpanded] = useState(false);
+  let done = 0;
+  let failed = 0;
+  let rejected = 0;
+  let waiting = 0;
+  for (const tool of tools) {
+    if (tool.status === 'ok') done += 1;
+    else if (tool.status === 'error') failed += 1;
+    else if (tool.status === 'rejected') rejected += 1;
+    else if (tool.status === 'pending') waiting += 1;
+  }
+
+  return (
+    <div className={`trace${expanded ? ' open' : ' collapsed'}`}>
+      <button
+        type="button"
+        className="trace-head"
+        aria-expanded={expanded}
+        title={expanded ? t('agent.traceHideTitle') : t('agent.traceShowTitle')}
+        onClick={onToggle}
+      >
+        <span className="trace-chev"><ChevronDownIcon /></span>
+        <span className="trace-count">{t('agent.traceActions', tools.length)}</span>
+        <span className="trace-meta">
+          {t('agent.traceDone', done)}
+          {failed > 0 && (
+            <>
+              {' · '}
+              <span className="trace-err">{t('agent.traceErrors', failed)}</span>
+            </>
+          )}
+          {rejected > 0 && ` · ${t('agent.traceRejected', rejected)}`}
+          {waiting > 0 && (
+            <span className="trace-wait">{` · ${t('agent.traceWaiting')}`}</span>
+          )}
+        </span>
+        <span className="trace-hint">{expanded ? t('agent.traceHide') : t('agent.traceShow')}</span>
+      </button>
+      <div className="trace-steps">
+        {tools.map((tool) => (
+          <TraceStep
+            key={tool.callId}
+            tool={tool}
+            decided={decidedCalls.has(tool.callId)}
+            registerStep={registerStep}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// One call as one line: icon, label, the main argument, and a status only when
+// it is not a plain success. A click opens the arguments and the output.
+function TraceStep({ tool, decided, registerStep }: {
+  tool: ToolCallView;
+  decided: boolean;
+  registerStep: (callId: string, el: HTMLDivElement | null) => void;
+}) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
   const name = toolLabel(tool, t);
-  // While the tool is running or awaiting approval, its main argument (a
-  // search query, command, path) is shown instead of the output.
-  const argPreview = mainArgPreview(tool.args);
-  const preview = (
-    tool.status === 'running' || tool.status === 'pending' ? argPreview : (tool.output ?? '')
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
-  const short = preview.length > 80 ? `${preview.slice(0, 80)}…` : preview;
+  // The row answers "what did it run": the main argument, not the output.
+  const preview = mainArgPreview(tool.args).replace(/\s+/g, ' ').trim();
+  // The decision is sent but the result has not arrived yet: the call is
+  // already running, not waiting for an answer.
+  const status = tool.status === 'pending'
+    ? (decided ? t('agent.statusRunning') : t('agent.traceWaiting'))
+    : tool.status === 'running'
+      ? t('agent.statusRunning')
+      : tool.status === 'rejected'
+        ? t('agent.toolRejected')
+        : tool.status === 'error'
+          ? t('agent.toolError')
+          : '';
 
   return (
     <div
-      className={`tool-card ${tool.status}${tool.name === 'web_search' ? ' web' : ''}`}
-      ref={(el) => registerCard(tool.callId, el)}
+      className={`trace-step ${tool.status}${open ? ' open' : ''}`}
+      ref={(el) => registerStep(tool.callId, el)}
     >
-      <div className="tool-card-row">
-        <span className={`tool-dot ${tool.status}`} />
-        <span className="tool-name" title={name}>{name}</span>
+      <button
+        type="button"
+        className="trace-row"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="trace-ico"><TraceIcon name={tool.name} /></span>
+        <span className="trace-label" title={name}>{name}</span>
+        <span className="trace-arg" title={preview}>{preview}</span>
         {tool.autoApproved && <span className="tool-auto">{t('agent.autoApproved')}</span>}
         {tool.server && tool.name !== 'connect_server' && (
           <span className="tool-server" title={t('agent.serverBadgeTitle', { name: tool.server })}>
             {tool.server}
           </span>
         )}
-        {tool.status === 'pending' ? (
-          <>
-            <span className="tool-status">
-              {decided ? t('agent.statusRunning') : t('agent.toolWaiting')}
-            </span>
-            <span className="tool-preview" title={preview}>{short || '—'}</span>
-          </>
-        ) : (
-          <>
-            <span className={`tool-status ${tool.status}`}>
-              {tool.status === 'running'
-                ? t('agent.statusRunning')
-                : tool.status === 'ok'
-                  ? t('agent.toolOk')
-                  : tool.status === 'rejected'
-                    ? t('agent.toolRejected')
-                    : t('agent.toolError')}
-            </span>
-            <span className="tool-preview" title={preview}>{short || '—'}</span>
-          </>
-        )}
-        <button className="btn btn-ghost btn-mini tool-toggle" onClick={() => setExpanded((x) => !x)}>
-          {expanded ? t('agent.hide') : t('agent.details')}
-        </button>
-      </div>
-      {expanded && (
-        <div className="tool-details">
+        {status && <span className={`trace-status ${tool.status}`}>{status}</span>}
+        <span className="trace-caret"><ChevronDownIcon /></span>
+      </button>
+      {open && (
+        <div className="trace-details">
           {Object.keys(tool.args).length > 0 && (
             <>
-              <div className="tool-details-label">{t('agent.argsLabel')}</div>
+              <div className="trace-det-label">{t('agent.argsLabel')}</div>
               <pre className="args-view">{JSON.stringify(tool.args, null, 2)}</pre>
             </>
           )}
           {tool.output !== undefined && (
             <>
-              <div className="tool-details-label">{t('agent.outputLabel')}{tool.truncated ? t('agent.outputTruncated') : ''}</div>
+              <div className="trace-det-label">
+                {t('agent.outputLabel')}{tool.truncated ? t('agent.outputTruncated') : ''}
+              </div>
               <pre className="output-view">{tool.output}</pre>
             </>
           )}
