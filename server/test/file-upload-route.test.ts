@@ -1,3 +1,4 @@
+import type { NextFunction, Request, Response } from 'express';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,6 +25,8 @@ const { filesRouter } = await import('../src/routes/files.js');
 
 let server: Server;
 let base = '';
+const handle = Buffer.from('upload');
+const writeFile = vi.fn();
 let sink: Writable;
 let receivedBytes = 0;
 let receivedChunks = 0;
@@ -53,8 +56,9 @@ class FakeUploadChannel extends Writable {
 
 beforeAll(async () => {
   const app = express();
+  app.use(express.json());
   app.use('/api/files', filesRouter);
-  app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     res.status(500).json({ error: 'Внутренняя ошибка сервера' });
   });
   server = app.listen(0, '127.0.0.1');
@@ -73,7 +77,15 @@ beforeEach(() => {
     },
   });
   mocks.withSftp.mockImplementation(async (_profile, fn) => fn({
-    createWriteStream: () => sink,
+    writeFile,
+    open: (_path: string, flag: string, mode: number, cb: (err: undefined, fd: Buffer) => void) => {
+      expect([flag, mode]).toEqual(['w', 0o666]);
+      cb(undefined, handle);
+    },
+    createWriteStream: (_path: string, options: { handle: Buffer; autoClose: boolean }) => {
+      expect(options).toMatchObject({ handle, autoClose: true });
+      return sink;
+    },
     stat: (_path: string, cb: (err: null, stats: { mode: number }) => void) => {
       queueMicrotask(() => cb(null, { mode: 0o040755 }));
     },
@@ -109,6 +121,23 @@ async function sendChunks(path: string, totalBytes: number): Promise<{ status: n
     })().catch(reject);
   });
 }
+
+describe('text writes', () => {
+  it.each([
+    ['', false, 'w'],
+    ['Hello, мир!\n', false, 'w'],
+    ['more', true, 'a'],
+  ] as const)('writes %j with append=%s without a chmod-producing stream', async (content, append, flag) => {
+    writeFile.mockImplementationOnce((_path, _data, _options, cb) => cb());
+    const response = await fetch(base + '/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ profileId: 'upload-p1', path: '/note', content, append }),
+    });
+    expect(response.status).toBe(200);
+    expect(writeFile).toHaveBeenLastCalledWith('/note', content, { flag, mode: 0o666 }, expect.any(Function));
+  });
+});
 
 describe('streaming file uploads', () => {
   it('uploads more than the former 200 MiB raw-body limit without buffering the request', async () => {
