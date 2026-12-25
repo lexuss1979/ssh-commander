@@ -19,7 +19,7 @@ vi.mock('../src/ssh/manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/ssh/manager.js')>();
   const sftp = {
     stat: (_p: string, cb: (e: null, a: unknown) => void) => cb(null, { size: 5, mode: 0o100644 }),
-    writeFile: (_p: string, _d: unknown, cb: (e: null) => void) => cb(null),
+    writeFile: (_p: string, _d: unknown, _options: unknown, cb: (e: null) => void) => cb(null),
     readFile: (_p: string, _e: string, cb: (e: null, d: string) => void) => cb(null, 'data'),
     readdir: (_p: string, cb: (e: null, l: unknown[]) => void) => cb(null, []),
   };

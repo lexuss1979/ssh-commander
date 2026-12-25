@@ -11,6 +11,7 @@ import {
   rmdir as sftpRmdir,
   stat as sftpStat,
   unlink as sftpUnlink,
+  uploadFile as sftpUploadFile,
   writeFile as sftpWriteFile,
 } from '../ssh/sftp.js';
 import { requireProfile } from '../profiles.js';
@@ -101,14 +102,7 @@ filesRouter.post('/write', async (req, res) => {
     const path = normalizePath(String(req.body?.path ?? ''));
     const content = String(req.body?.content ?? '');
     const append = Boolean(req.body?.append);
-    await withSftp(profile, (sftp) =>
-      new Promise<void>((resolve, reject) => {
-        const ws = sftp.createWriteStream(path, { flags: append ? 'a' : 'w' });
-        ws.on('error', reject);
-        ws.on('close', () => resolve());
-        ws.end(content);
-      }),
-    );
+    await withSftp(profile, (sftp) => sftpWriteFile(sftp, path, content, append));
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
@@ -223,9 +217,7 @@ filesRouter.post(
       return;
     }
     const target = joinRemotePath(dir, name);
-    await withSftp(profile, async (sftp) => {
-      await pipeline(req, sftp.createWriteStream(target));
-    });
+    await withSftp(profile, (sftp) => sftpUploadFile(sftp, target, req));
     res.json({ ok: true, path: target });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });

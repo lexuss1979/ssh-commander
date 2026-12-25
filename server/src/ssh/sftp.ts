@@ -1,3 +1,6 @@
+import { once } from 'node:events';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { SFTPWrapper, Stats } from 'ssh2';
 
 export interface SftpEntry {
@@ -51,13 +54,31 @@ export function readRange(sftp: SFTPWrapper, path: string, start: number, end: n
   });
 }
 
-export function writeFile(sftp: SFTPWrapper, path: string, data: string | Buffer): Promise<void> {
+export function writeFile(sftp: SFTPWrapper, path: string, data: string | Buffer, append = false): Promise<void> {
   return new Promise((resolve, reject) => {
-    sftp.writeFile(path, data, (err) => {
+    sftp.writeFile(path, data, { flag: append ? 'a' : 'w', mode: 0o666 }, (err) => {
       if (err) reject(toError(err, 'write failed'));
       else resolve();
     });
   });
+}
+
+export async function uploadFile(sftp: SFTPWrapper, path: string, source: Readable): Promise<void> {
+  // ssh2's WriteStream.open() calls fchmod after OPEN, overriding the server's
+  // umask and existing permissions. Supply a handle so the stream skips open().
+  const handle = await new Promise<Buffer>((resolve, reject) => {
+    sftp.open(path, 'w', 0o666, (err, fd) => err ? reject(err) : resolve(fd));
+  });
+
+  let stream;
+  try {
+    stream = sftp.createWriteStream(path, { handle, autoClose: true });
+  } catch (err) {
+    sftp.close(handle, () => {});
+    throw err;
+  }
+  // ssh2 can finish the writable before the server acknowledges CLOSE.
+  await Promise.all([once(stream, 'close'), pipeline(source, stream)]);
 }
 
 export function mkdir(sftp: SFTPWrapper, path: string): Promise<void> {

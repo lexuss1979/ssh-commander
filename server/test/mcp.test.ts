@@ -21,7 +21,7 @@ vi.mock('../src/ssh/manager.js', () => ({
     fn({
       stat: (_p: string, cb: (e: Error | null, s: unknown) => void) => cb(null, { size: 10 }),
       readFile: (_p: string, _e: string, cb: (e: Error | null, d: string) => void) => cb(null, 'mock-file-content'),
-      writeFile: (_p: string, _d: string, cb: (e: Error | null) => void) => cb(null),
+      writeFile: (_p: string, _d: string, _options: unknown, cb: (e: Error | null) => void) => cb(null),
       readdir: (_p: string, cb: (e: Error | null, l: unknown[]) => void) => cb(null, []),
     }),
   ),
