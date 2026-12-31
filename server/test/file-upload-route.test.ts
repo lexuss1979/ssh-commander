@@ -34,6 +34,7 @@ let receivedChunks = 0;
 class FakeUploadChannel extends Writable {
   stderr = new EventEmitter();
   archiveBytes = 0;
+  resumed = false;
 
   constructor() {
     super({ autoDestroy: false });
@@ -51,6 +52,11 @@ class FakeUploadChannel extends Writable {
 
   close(): void {
     this.destroy();
+  }
+
+  resume(): this {
+    this.resumed = true;
+    return this;
   }
 }
 
@@ -174,5 +180,6 @@ describe('streaming file uploads', () => {
     expect(response.status, response.body).toBe(200);
     expect(JSON.parse(response.body)).toEqual({ ok: true });
     expect(channel.archiveBytes).toBe(3 * 1024 * 1024);
+    expect(channel.resumed).toBe(true);
   });
 });

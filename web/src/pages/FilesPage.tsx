@@ -14,12 +14,25 @@ import type { AgentAskMode, FileEntry, FileListResponse, FileSearchResult, Profi
 import { LogViewer } from '../components/LogViewer';
 import { Modal } from '../components/Modal';
 import { TipBanner } from '../components/TipBanner';
+import { UploadStatusBar } from '../components/UploadStatusBar';
 import { useSortBy, SortableTh } from '../hooks/useSortBy';
 import { useT } from '../i18n';
 import { isTipSeen, markTipSeen } from '../tips';
+import {
+  createUploadStore,
+  UploadQueueTracker,
+  type UploadProgressTotals,
+  type UploadStatus,
+} from '../upload-progress';
 
 // The editor with highlighting loads as a separate chunk to keep the main bundle small
 const CodeEditor = lazy(() => import('../components/CodeEditor'));
+
+// Directory listing auto-sync: sequential, visible-tab-only polling. Five
+// seconds matches the other live tabs (Services, Nginx, Ports, Cron) and a
+// single readdir on the persistent SFTP connection is cheap.
+const AUTO_SYNC_INTERVAL_MS = 5000;
+const AUTO_SYNC_INTERVAL_SEC = AUTO_SYNC_INTERVAL_MS / 1000;
 
 interface Props {
   profile: Profile;
@@ -141,6 +154,13 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   const overflowMenuRef = useRef<HTMLDivElement>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  // Listing requests are sequenced and aborted on navigation/tab hide: a
+  // stale response must never replace the current directory's entries.
+  const listingSeq = useRef(0);
+  const listingAbort = useRef<AbortController | null>(null);
+  const loadRef = useRef<((background?: boolean) => Promise<void>) | null>(null);
   const [editTarget, setEditTarget] = useState<FileEntry | null>(null);
   const [editContent, setEditContent] = useState('');
   const [editLoading, setEditLoading] = useState(false);
@@ -154,6 +174,9 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   const fileInputRef = useRef<HTMLInputElement>(null);
   const archiveInputRef = useRef<HTMLInputElement>(null);
   const [uploadingArchive, setUploadingArchive] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadStore] = useState(createUploadStore);
+  const uploadBusyRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchMode, setSearchMode] = useState<'name' | 'content'>('name');
   const [searching, setSearching] = useState(false);
@@ -183,26 +206,106 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   }), []);
   const { sort: fileSort, toggle: toggleFileSort, sorted: sortedEntries } = useSortBy(entries, fileAccessors, { key: 'name', dir: 'asc' });
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (background = false): Promise<void> => {
+    const seq = ++listingSeq.current;
+    listingAbort.current?.abort();
+    const controller = new AbortController();
+    listingAbort.current = controller;
+    if (background) setSyncing(true);
+    else setLoading(true);
     try {
-      const data = await api<FileListResponse>(fileQuery(profile.id, path));
+      const data = await api<FileListResponse>(fileQuery(profile.id, path), { signal: controller.signal });
+      if (seq !== listingSeq.current) return;
       setEntries(data.entries);
+      // Selections of entries that disappeared on the server are dropped;
+      // unchanged selections keep their identity.
+      setSelected((prev) => {
+        if (prev.size === 0) return prev;
+        const present = new Set(data.entries.map((e) => e.path));
+        const next = new Set<string>();
+        for (const p of prev) if (present.has(p)) next.add(p);
+        return next.size === prev.size ? prev : next;
+      });
+      setSyncError(null);
       // Folder-download tip: arm once, on the first listing that has a
       // directory (not re-armed per folder while the tip is alive).
       if (!isTipSeen('files-folder-download') && data.entries.some((e) => e.isDirectory)) {
         setShowFolderTip(true);
       }
     } catch (err) {
-      showError((err as Error).message);
+      if (seq !== listingSeq.current) return;
+      if ((err as Error).name === 'AbortError') return;
+      const message = (err as Error).message;
+      // Background failures are visible in the toolbar indicator instead of
+      // a toast every 5 seconds; an explicit refresh still reports a toast.
+      setSyncError(message);
+      if (!background) showError(message);
     } finally {
-      setLoading(false);
+      if (seq === listingSeq.current) {
+        setLoading(false);
+        setSyncing(false);
+        listingAbort.current = null;
+      }
     }
   }, [profile.id, path, showError]);
 
+  // Cancel an in-flight listing and invalidate its response by bumping the
+  // sequence: used when an upload starts so a stale listing cannot replace
+  // the table while a file is being written or extracted.
+  const cancelListing = useCallback(() => {
+    listingSeq.current++;
+    const controller = listingAbort.current;
+    listingAbort.current = null;
+    controller?.abort();
+    setLoading(false);
+    setSyncing(false);
+  }, []);
+
+  // The latest listing callback, for completions of long async actions: an
+  // upload may finish after the user navigated to another directory or hid
+  // the tab. Only a visible page arms it; a hidden/unmounted page ignores
+  // late completions instead of firing requests and toasts on another tab.
+  const refresh = useCallback(() => {
+    if (uploadBusyRef.current) return;
+    void loadRef.current?.();
+  }, []);
+
+  // Load immediately on navigation and when the keep-alive tab becomes visible;
+  // a hidden tab holds no in-flight listing request and disarms refresh().
   useEffect(() => {
+    if (!visible) {
+      loadRef.current = null;
+      return;
+    }
+    loadRef.current = load;
     void load();
-  }, [load]);
+    return () => {
+      loadRef.current = null;
+      listingAbort.current?.abort();
+    };
+  }, [load, visible]);
+
+  // Auto-sync only while the tab is visible: sequential requests, never
+  // overlapping a manual load or an upload, and paused while hidden.
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    let timer = 0;
+    const tick = async () => {
+      if (cancelled) return;
+      if (!uploadBusyRef.current && !listingAbort.current) {
+        await load(true);
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(() => void tick(), AUTO_SYNC_INTERVAL_MS);
+      }
+    };
+    timer = window.setTimeout(() => void tick(), AUTO_SYNC_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [load, visible]);
 
   // "Open in files" from the "What takes space" navigator (epic 16): a
   // one-shot navigation to a path. The page is mounted keep-alive — the
@@ -219,7 +322,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   const reconnect = async () => {
     try {
       await api(`/api/profiles/${encodeURIComponent(profile.id)}/reconnect`, { method: 'POST' });
-      void load();
+      refresh();
     } catch (err) {
       showError((err as Error).message);
     }
@@ -227,17 +330,46 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
 
   const uploadArchive = async (files: FileList | null) => {
     const file = files?.[0];
-    if (!file) return;
+    if (!file || uploadBusyRef.current) return;
+    uploadBusyRef.current = true;
+    setUploadBusy(true);
+    cancelListing();
     setUploadingArchive(true);
+    let sent = false;
+    const show = (phase: UploadStatus['phase'], loaded: number) => {
+      uploadStore.set({
+        kind: 'archive',
+        phase,
+        fileName: file.name,
+        fileIndex: 1,
+        fileCount: 1,
+        bytesSent: Math.max(0, Math.min(file.size, loaded)),
+        bytesTotal: file.size,
+        processedFiles: 0,
+        failedFiles: 0,
+      });
+    };
+    show('uploading', 0);
     try {
-      await uploadDirArchive(profile.id, path, file);
+      await uploadDirArchive(profile.id, path, file, {
+        onProgress: (loaded) => {
+          if (!sent) show('uploading', loaded);
+        },
+        onUploaded: () => {
+          sent = true;
+          show('processing', file.size);
+        },
+      });
     } catch (err) {
       showError(`${file.name}: ${(err as Error).message}`);
     } finally {
+      uploadBusyRef.current = false;
+      setUploadBusy(false);
       setUploadingArchive(false);
+      uploadStore.set(null);
       if (archiveInputRef.current) archiveInputRef.current.value = '';
+      refresh();
     }
-    void load();
   };
 
   const runSearch = async () => {
@@ -276,15 +408,55 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   };
 
   const upload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    for (const file of Array.from(files)) {
-      try {
-        await uploadFile(profile.id, path, file.name, file);
-      } catch (err) {
-        showError(`${file.name}: ${(err as Error).message}`);
+    if (!files || files.length === 0 || uploadBusyRef.current) return;
+    const list = Array.from(files);
+    uploadBusyRef.current = true;
+    setUploadBusy(true);
+    cancelListing();
+    const tracker = new UploadQueueTracker(list);
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const file = list[i];
+        const fileIndex = i + 1;
+        const fileCount = list.length;
+        let sent = false;
+        const show = (phase: UploadStatus['phase'], totals: UploadProgressTotals = tracker.snapshot()) => {
+          uploadStore.set({
+            kind: 'files',
+            phase,
+            fileName: file.name,
+            fileIndex,
+            fileCount,
+            ...totals,
+          });
+        };
+        tracker.beginFile(file.size);
+        show('uploading');
+        try {
+          await uploadFile(profile.id, path, file.name, file, {
+            onProgress: (loaded) => {
+              if (!sent) show('uploading', tracker.reportProgress(loaded));
+            },
+            onUploaded: () => {
+              sent = true;
+              show('processing', tracker.reportFullySent());
+            },
+          });
+          tracker.completeFile();
+        } catch (err) {
+          // Only bytes actually reported as sent count; the unsent remainder
+          // stays out of bytesSent and the failure gets its own counter.
+          show('uploading', tracker.failFile());
+          showError(`${file.name}: ${(err as Error).message}`);
+        }
       }
+    } finally {
+      uploadBusyRef.current = false;
+      setUploadBusy(false);
+      uploadStore.set(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      refresh();
     }
-    void load();
   };
 
   // Drag & drop: an enter/leave counter handles nested elements correctly.
@@ -292,7 +464,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
     e.preventDefault();
     e.stopPropagation();
     dragCounter.current++;
-    if (e.dataTransfer.types.includes('Files')) setDragOver(true);
+    if (!uploadBusyRef.current && e.dataTransfer.types.includes('Files')) setDragOver(true);
   };
   const onDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
@@ -313,7 +485,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
     dragCounter.current = 0;
     setDragOver(false);
     const files = e.dataTransfer.files;
-    if (files.length > 0) await upload(files);
+    if (files.length > 0 && !uploadBusyRef.current) await upload(files);
   };
 
   // Multi-select: toggle, select all, batch download/delete.
@@ -494,7 +666,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
       }
     }
     setSelected(new Set());
-    void load();
+    refresh();
   };
 
   const remove = async (entry: FileEntry) => {
@@ -510,7 +682,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
         method: 'POST',
         body: JSON.stringify({ profileId: profile.id, path: entry.path, recursive }),
       });
-      void load();
+      refresh();
     } catch (err) {
       showError((err as Error).message);
     }
@@ -558,7 +730,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
         body: JSON.stringify({ profileId: profile.id, path: editTarget.path, content: editContent }),
       });
       setEditTarget(null);
-      void load();
+      refresh();
     } catch (err) {
       showError((err as Error).message);
     }
@@ -586,7 +758,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
         });
       }
       setPromptState(null);
-      void load();
+      refresh();
     } catch (err) {
       showError((err as Error).message);
     }
@@ -652,7 +824,11 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
             </div>
             <span className="tools-sep" />
             <div className="tools-group">
-              <button className="btn btn-small" onClick={() => fileInputRef.current?.click()}>
+              <button
+                className="btn btn-small"
+                disabled={uploadBusy}
+                onClick={() => fileInputRef.current?.click()}
+              >
                 <span className="ic">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M12 16V4M6 10l6-6 6 6" />
@@ -663,7 +839,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
               </button>
               <button
                 className="btn btn-small"
-                disabled={uploadingArchive}
+                disabled={uploadBusy}
                 onClick={() => archiveInputRef.current?.click()}
                 title={t('files.archiveTitle')}
               >
@@ -698,7 +874,20 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
             </div>
             <span className="tools-sep" />
             <div className="tools-group">
-              <button className="btn btn-ghost btn-small" onClick={() => void load()}>↻ {t('common.refresh')}</button>
+              <button className="btn btn-ghost btn-small" disabled={uploadBusy} onClick={refresh}>↻ {t('common.refresh')}</button>
+              <span
+                className={`files-sync${syncError ? ' files-sync-error' : loading || syncing ? ' syncing' : ''}`}
+                title={
+                  syncError
+                    ? t('files.autoSyncErrorTitle', { error: syncError })
+                    : t('files.autoSyncTitle', { sec: AUTO_SYNC_INTERVAL_SEC })
+                }
+              >
+                <span className="files-sync-dot" aria-hidden />
+                {syncError
+                  ? t('files.autoSyncError')
+                  : t('files.autoSyncStatus', { sec: AUTO_SYNC_INTERVAL_SEC })}
+              </span>
               <button
                 className="btn btn-ghost btn-small"
                 title={t('files.reconnectTitle')}
@@ -976,6 +1165,8 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
           </tbody>
         </table>
       </div>
+
+      <UploadStatusBar store={uploadStore} />
 
       {overflowMenu &&
         (() => {
