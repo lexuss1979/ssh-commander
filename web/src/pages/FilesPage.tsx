@@ -18,6 +18,7 @@ import { UploadStatusBar } from '../components/UploadStatusBar';
 import { useSortBy, SortableTh } from '../hooks/useSortBy';
 import { useT } from '../i18n';
 import { isTipSeen, markTipSeen } from '../tips';
+import { entriesForPath, type PathListing } from '../file-listing';
 import {
   createUploadStore,
   UploadQueueTracker,
@@ -152,7 +153,9 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   // The "More" overflow menu (rarely used row actions).
   const [overflowMenu, setOverflowMenu] = useState<{ path: string; x: number; y: number } | null>(null);
   const overflowMenuRef = useRef<HTMLDivElement>(null);
-  const [entries, setEntries] = useState<FileEntry[]>([]);
+  // Directory listings are tagged with the path they belong to: while a new
+  // directory is loading, the previous rows are never shown under the new path.
+  const [listing, setListing] = useState<PathListing<FileEntry> | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -160,6 +163,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   // stale response must never replace the current directory's entries.
   const listingSeq = useRef(0);
   const listingAbort = useRef<AbortController | null>(null);
+  const listingBackground = useRef(false);
   const loadRef = useRef<((background?: boolean) => Promise<void>) | null>(null);
   const [editTarget, setEditTarget] = useState<FileEntry | null>(null);
   const [editContent, setEditContent] = useState('');
@@ -197,6 +201,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
   const [showFolderTip, setShowFolderTip] = useState(false);
   const [logPinTipActive, setLogPinTipActive] = useState(() => !isTipSeen('files-log-pin'));
 
+  const entries = entriesForPath(listing, path);
   const fileAccessors = useMemo(() => ({
     // Folders always come before files; within a group — alphabetically.
     name: (e: FileEntry) => `${e.isDirectory ? '0' : '1'}${e.name.toLowerCase()}`,
@@ -211,12 +216,13 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
     listingAbort.current?.abort();
     const controller = new AbortController();
     listingAbort.current = controller;
+    listingBackground.current = background;
     if (background) setSyncing(true);
     else setLoading(true);
     try {
       const data = await api<FileListResponse>(fileQuery(profile.id, path), { signal: controller.signal });
       if (seq !== listingSeq.current) return;
-      setEntries(data.entries);
+      setListing({ path, entries: data.entries });
       // Selections of entries that disappeared on the server are dropped;
       // unchanged selections keep their identity.
       setSelected((prev) => {
@@ -245,15 +251,19 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
         setLoading(false);
         setSyncing(false);
         listingAbort.current = null;
+        listingBackground.current = false;
       }
     }
   }, [profile.id, path, showError]);
 
-  // Cancel an in-flight listing and invalidate its response by bumping the
-  // sequence: used when an upload starts so a stale listing cannot replace
-  // the table while a file is being written or extracted.
-  const cancelListing = useCallback(() => {
+  // Cancel an in-flight BACKGROUND listing and invalidate its response by
+  // bumping the sequence. A foreground navigation/manual load is left alone:
+  // the table shows no rows for the new path until that response arrives, and
+  // cancelling it would strand the page on an old directory's listing.
+  const cancelBackgroundListing = useCallback(() => {
+    if (!listingBackground.current) return;
     listingSeq.current++;
+    listingBackground.current = false;
     const controller = listingAbort.current;
     listingAbort.current = null;
     controller?.abort();
@@ -333,7 +343,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
     if (!file || uploadBusyRef.current) return;
     uploadBusyRef.current = true;
     setUploadBusy(true);
-    cancelListing();
+    cancelBackgroundListing();
     setUploadingArchive(true);
     let sent = false;
     const show = (phase: UploadStatus['phase'], loaded: number) => {
@@ -412,7 +422,7 @@ export function FilesPage({ profile, showError, visible, onAskAgent, onProfilesC
     const list = Array.from(files);
     uploadBusyRef.current = true;
     setUploadBusy(true);
-    cancelListing();
+    cancelBackgroundListing();
     const tracker = new UploadQueueTracker(list);
     try {
       for (let i = 0; i < list.length; i++) {
