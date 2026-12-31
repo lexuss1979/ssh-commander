@@ -470,6 +470,10 @@ filesRouter.post(
       return;
     }
     const channel = await execRawChannel(profile, buildTarUploadCommand(path));
+    // tar -xzf produces no stdout, but ssh2 keeps the channel open while the
+    // readable side is paused — drain it so 'close' fires and the request
+    // finishes after extraction.
+    channel.resume();
     let stderr = '';
     channel.stderr.on('data', (d: Buffer) => {
       if (stderr.length < 65536) stderr += d.toString();

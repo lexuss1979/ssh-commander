@@ -1937,6 +1937,139 @@ body.resizing-agent {
   overflow-x: auto;
 }
 
+/* Auto-sync indicator in the files toolbar */
+.files-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.files-sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.files-sync.syncing .files-sync-dot {
+  background: var(--accent);
+  animation: sync-pulse 0.9s ease-in-out infinite;
+}
+
+.files-sync-error {
+  color: var(--danger);
+}
+
+.files-sync-error .files-sync-dot {
+  background: var(--danger);
+  animation: none;
+}
+
+@keyframes sync-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Upload queue status bar, pinned to the bottom of the files page. */
+.upload-statusbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised);
+  font-size: 12px;
+}
+
+.upload-spinner {
+  width: 14px;
+  height: 14px;
+}
+
+.upload-status-text {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  max-width: 45%;
+}
+
+.upload-status-name {
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-status-meta {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.upload-status-failed {
+  color: var(--danger);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.upload-progress {
+  position: relative;
+  flex: 1;
+  min-width: 120px;
+  height: 6px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  border-radius: 6px;
+  background: var(--accent);
+  transition: width 0.12s linear;
+}
+
+.upload-progress.indeterminate::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 40%;
+  border-radius: 6px;
+  background: var(--accent);
+  animation: scan 1.2s ease-in-out infinite;
+}
+
+.upload-status-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-percent {
+  min-width: 32px;
+  text-align: right;
+  font-weight: 600;
+}
+
 /* Breadcrumbs */
 .breadcrumbs {
   display: flex;

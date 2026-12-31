@@ -130,30 +130,65 @@ export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+export interface UploadCallbacks {
+  /** Bytes handed to the network layer and the expected body size. */
+  onProgress?: (loaded: number, total: number) => void;
+  /** The request body is sent; the server is still writing/extracting it. */
+  onUploaded?: () => void;
+}
+
+// XHR instead of fetch: only XHR exposes upload progress events in every
+// supported browser. The response handling mirrors fetch-based helpers.
+function sendUpload(
+  url: string,
+  body: Blob,
+  contentType: string,
+  callbacks?: UploadCallbacks,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('content-type', contentType);
+    xhr.upload.onprogress = (event) => {
+      const total = event.lengthComputable ? event.total : body.size;
+      const loaded = total > 0 ? Math.min(event.loaded, total) : 0;
+      callbacks?.onProgress?.(loaded, total);
+    };
+    xhr.upload.onload = () => {
+      callbacks?.onProgress?.(body.size, body.size);
+      callbacks?.onUploaded?.();
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      if (xhr.status === 401) unauthorizedHandler?.();
+      let message = xhr.statusText || t('common.errorRequest');
+      try {
+        const parsed = JSON.parse(xhr.responseText) as { error?: string };
+        if (parsed.error) message = parsed.error;
+      } catch {
+        /* keep statusText */
+      }
+      reject(new ApiError(xhr.status, message));
+    };
+    xhr.onerror = () => reject(new ApiError(0, t('files.uploadNetworkError')));
+    xhr.onabort = () => reject(new ApiError(0, t('common.errorRequest')));
+    xhr.send(body);
+  });
+}
+
 export async function uploadFile(
   profileId: string,
   dir: string,
   name: string,
   file: Blob,
+  callbacks?: UploadCallbacks,
 ): Promise<void> {
   const params = new URLSearchParams({ profileId, dir, name });
-  const res = await fetch(`/api/files/upload?${params}`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/octet-stream' },
-    body: file,
-  });
-  if (!res.ok) {
-    if (res.status === 401) unauthorizedHandler?.();
-    let message = res.statusText;
-    try {
-      const body = await res.json();
-      message = body.error ?? message;
-    } catch {
-      /* keep statusText */
-    }
-    throw new ApiError(res.status, message);
-  }
+  await sendUpload(`/api/files/upload?${params}`, file, 'application/octet-stream', callbacks);
 }
 
 export function downloadUrl(profileId: string, path: string): string {
@@ -1213,25 +1248,14 @@ export async function downloadBatch(profileId: string, dirPath: string, names: s
   URL.revokeObjectURL(url);
 }
 
-export async function uploadDirArchive(profileId: string, path: string, file: Blob): Promise<void> {
+export async function uploadDirArchive(
+  profileId: string,
+  path: string,
+  file: Blob,
+  callbacks?: UploadCallbacks,
+): Promise<void> {
   const params = new URLSearchParams({ profileId, path });
-  const res = await fetch(`/api/files/upload-dir?${params}`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/gzip' },
-    body: file,
-  });
-  if (!res.ok) {
-    if (res.status === 401) unauthorizedHandler?.();
-    let message = res.statusText;
-    try {
-      const body = await res.json();
-      message = body.error ?? message;
-    } catch {
-      /* keep statusText */
-    }
-    throw new ApiError(res.status, message);
-  }
+  await sendUpload(`/api/files/upload-dir?${params}`, file, 'application/gzip', callbacks);
 }
 
 export async function searchFiles(
